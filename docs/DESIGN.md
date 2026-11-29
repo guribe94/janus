@@ -5,8 +5,9 @@ each host, workers in any coding tool, verified context refresh, and a read-only
 
 - **One root.** `PROJECT/.janus` owns config, memory, handoff, briefs, results, the board and janus-made worktrees. One resolver
   (`context.find_root`) serves the CLI, monitor, hooks, registry, watcher, install and setup. Source repositories stay where they are.
-- **Observations, not bookkeeping.** `check` derives findings from hosts, units, board and queues now; there is nothing to acknowledge, no
-  deadline, no stale-note tracking. An unreachable host is unknown, never a reason to move or relaunch work.
+- **Dispatch follows observed state.** Check and fill use the same ready work, briefs and placement checks. Due holds, unresolved placements
+  and blocked units wake the orchestrator for review. An assigned job queues on its healthy build host. Portable units can use a configured fallback host after an outage. Existing execution on an
+  unreachable host remains uncertain; its recovery uses the job record or the stranded unit’s report and patch.
 - **Memory is the one place for binding instructions** (`janus/memory.py`); routing restrictions live once in `janus.toml` and are enforced
   by `ledger.route_ok` (launch and resume); a fallback route needs `[routing] fallback = true`. Handoff is curated, not generated.
 - **Each host owns its work.** Admission, tests and merge preparation run where the tree is (`janus run`, `janus land` over ssh); the host's

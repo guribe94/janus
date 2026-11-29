@@ -1,6 +1,7 @@
 """imp-sched: host discovery, late-binding placement, CPU scheduling, install-host. Standard library only; no network."""
-import os, subprocess, sys, tempfile, textwrap, time, unittest
+import argparse, contextlib, io, json, os, subprocess, sys, tempfile, textwrap, time, unittest
 from pathlib import Path
+from unittest import mock
 
 from janusload import conf, load
 
@@ -80,14 +81,221 @@ class Placement(unittest.TestCase):
         # skill-fix53: a unit whose brief says what it needs goes to a host whose profile has it (no host name in the brief);
         # catches: such a unit placed by room alone on a host without the tool
         brief = self.d / "b.md"; brief.write_text("HOST-NEEDS: podman, device=usb\n")
-        a = type("A", (), {"host": None, "test_host": None, "unit": "u"})()
-        self.assertEqual(janus.place(self.cfg, a, brief, {}, [], {})[0], ["lx"])
+        a = type("A", (), {"host": None, "test_host": None, "unit": "u", "kind": "implement"})()
+        self.assertEqual(janus.choose(self.cfg, a, brief, {}, [], {n: probe_of() for n in self.cfg.hosts})[1], "lx")
     def test_pinned_job_stays_and_needs_are_kept_on_requeue(self):
         """Catches: a thrash stop moving a job pinned with --host, or re-queueing a --needs job on a host that lacks them."""
         hs = {"here": probe_of(), "lx": probe_of(), "big": probe_of()}
         self.assertEqual(janus.requeue_host(self.cfg, hs, [], "lx", {"pinned": True, "lane": "jobs"}), "lx")
         self.assertEqual(janus.requeue_host(self.cfg, hs, [], "lx", {"needs": ["linux"], "lane": "jobs"}), "big")
         self.assertEqual(janus.requeue_host(self.cfg, hs, [], "big", {"needs": ["device=usb"], "lane": "jobs"}), "lx")
+
+class StandaloneFailover(unittest.TestCase):
+    tearDown = Placement.tearDown
+    def setUp(self):
+        Placement.setUp(self)
+        self.wt = self.d / "worktree"
+        self.wt.mkdir()
+        self.cfg.run.dry = True
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        from janus.actions import jobs
+        for k, result in (("broad_why", None), ("tree_guard", None), ("sync_wt", None), ("write_cap", (0, "", ""))):
+            self.stack.enter_context(mock.patch.object(jobs, k, return_value=result))
+        from janus import lane
+        self.add = self.stack.enter_context(mock.patch.object(lane, "queue_job", return_value=(0, "17")))
+
+    def run_job(self, host=None, needs=None, **kw):
+        opts = dict(host=host, needs=needs, lane="jobs", unit=None, wt=str(self.wt), usb=False,
+                    priority=0, no_wait=True, subdir=None, allow_unmerged=True, command=["make thing"], broad=None)
+        a = argparse.Namespace(**(opts | kw))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            janus.cmd_run(self.cfg, a)
+        return buf.getvalue()
+
+    def test_unit_queues_on_its_assigned_host_and_defers_fallback_during_usb(self):
+        self.cfg.c["project"]["fallback_hosts"] = ["big"]
+        self.cfg.hosts["big"]["defer_fallback_during_usb"] = True
+        self.probes["lx"] = probe_of(cap_admit="busy")
+        with mock.patch.object(janus, "Beads") as beads:
+            beads.return_value.units.return_value = [{"name": "av63", "build": "lx", "host": "here"}]
+            beads.return_value.units.return_value[0].update(build="big", preferred_build="lx")
+            self.assertIn("host lx,", self.run_job(needs=["linux"], unit="av63"))
+            self.assertIn("host lx,", self.run_job("lx", ["linux"], unit="av63"))
+            with mock.patch.dict(os.environ, {"JANUS_UNIT": "av63", "JANUS_ROLE": "agent"}):
+                beads.return_value.units.return_value[0]["build_needs"] = "linux,device=usb"
+                self.assertIn("host lx,", self.run_job("big", ["none"]))
+                self.probes["lx"] = {"ok": False}
+                self.assertIn("pueue add -g place", self.run_job("big", ["none"]))
+                self.cfg.run.dry = False; self.cfg.run.ro = False
+                with mock.patch.object(janus, "hrun", return_value=(0, "12", "")) as wrapper:
+                    self.assertEqual(self.run_job("big", ["none"]), "here:12\n")
+                self.assertIn("--unit av63", wrapper.call_args.args[1])
+                self.assertNotIn("--host big", wrapper.call_args.args[1])
+                self.assertIn("device=usb", wrapper.call_args.args[1])
+                pending, = (self.cfg.f("runs") / "jobs").glob("*.pending")
+                self.probes["lx"] = probe_of()
+                with mock.patch.dict(os.environ, {"JANUS_WRAP": pending.stem, "JANUS_ROLE": "", "JANUS_UNIT": ""}):
+                    self.assertEqual(self.run_job(needs=["linux", "device=usb"], unit="av63", place_wait=True), "lx:17\n")
+                self.assertFalse(pending.exists())
+                self.cfg.run.dry = True
+                beads.return_value.units.return_value[0].pop("build_needs")
+            self.probes["lx"] = {"ok": False}
+            self.assertIn("host big,", self.run_job(needs=["linux"], unit="av63"))
+            self.cfg.c["project"]["fallback_hosts"] = []
+            self.assertNotIn("host big,", self.run_job("lx", ["linux"], unit="av63"))
+            self.cfg.c["project"]["fallback_hosts"] = ["big"]
+            usb = {"command": "bash /r/runs/sweep.sh", "group": "jobs", "label": janus.tag(self.cfg, "unit:sweep")}
+            self.cfg.run.ro = False
+            self.cfg.jput("runs/jobs/sweep.json", {"host": "big", "task": "8", "usb": True})
+            for state in ("Queued", {"Running": {}}):
+                self.probes["big"] = probe_of(pueue={"tasks": {"8": dict(usb, status=state)}})
+                self.assertIn("pueue add -g place", self.run_job(needs=["linux"], unit="av63"))
+            self.probes["big"]["pueue"]["tasks"]["8"]["status"] = {"Done": {"result": "Success"}}
+            self.assertIn("host big,", self.run_job(needs=["linux"], unit="av63"))
+
+    def test_preference_and_usb_on_replacement(self):
+        self.assertIn("host lx,", self.run_job("lx", ["linux"]))
+        self.probes["lx"] = probe_of(cap_admit="cores")
+        self.assertIn("host big,", self.run_job("lx", ["linux"]))
+        self.probes.clear()
+        self.probes["big"] = {"ok": False, "err": "offline"}
+        for host in ("missing", "big"):
+            self.assertIn("host lx,", self.run_job(host, ["linux"], usb=True))
+        self.cfg.run.dry = False
+        self.cfg.run.ro = False
+        self.run_job("missing", ["linux"], usb=True)
+        rec, = (self.cfg.f("runs") / "jobs").glob("*.json")
+        spec = json.loads(rec.read_text())
+        self.assertEqual(spec["host"], "lx")
+        self.assertTrue(spec["usb"])
+        self.assertEqual(janus.requeue_host(self.cfg, {n: probe_of() for n in self.cfg.hosts}, [], "lx", spec), "lx")
+
+    def test_explicit_none_and_unavailable_marks(self):
+        self.assertEqual(janus.parse_needs(["none"]), {})
+        self.assertFalse(janus.host_meets(self.cfg, "here", {"os": "linux"}, janus.parse_needs(["device=usb"]))[0])
+        self.cfg.run.dry = False
+        self.cfg.jput(janus.MARKS, {"lx": {"mark": "gone"}, "big": {"mark": "returning"}})
+        self.cfg.run.dry = True
+        self.assertIn("host here,", self.run_job("lx", ["none"]))
+        self.assertIn("host here,", self.run_job(None, ["none"]))
+        self.assertFalse((self.cfg.f("runs") / "jobs").exists())
+        self.add.assert_not_called()
+
+    def test_remote_only_refusal_has_a_recurring_withdrawable_request(self):
+        self.cfg.run.dry = False
+        self.probes["lx"] = {"ok": False, "err": "offline"}
+        with mock.patch.object(janus, "Beads") as beads:
+            beads.return_value.units.return_value = []
+            with self.assertRaisesRegex(janus.Err, "lx:/tmp/unit") as why:
+                self.run_job("lx", wt="lx:/tmp/unit")
+        first = janus.job_placement_findings(self.cfg, self.probes)
+        self.assertEqual(first, janus.job_placement_findings(self.cfg, self.probes))
+        key, text = first[0]
+        self.assertTrue(key.startswith("placement:job:"))
+        self.assertIn("lx:/tmp/unit", text)
+        request = key.split(":")[-1]
+        self.assertIn("janus cancel " + request, str(why.exception))
+        janus.cancel_job(self.cfg, request)
+        self.assertEqual(janus.job_placement_findings(self.cfg, self.probes), [])
+        self.add.assert_not_called()
+
+    def test_remote_only_requirements_are_validated_here(self):
+        with mock.patch.object(janus, "Beads") as beads:
+            beads.return_value.units.return_value = []
+            self.assertIn("host lx,", self.run_job("lx", ["device=usb"], wt="lx:/tmp/unit"))
+            self.cfg.run.dry = False; self.cfg.run.ro = False
+            with self.assertRaisesRegex(janus.Err, "no device gpu"):
+                self.run_job("lx", ["device=gpu"], wt="lx:/tmp/unit")
+        key, text = janus.job_placement_findings(self.cfg, self.probes)[0]
+        self.assertIn("lx:/tmp/unit", text)
+        self.assertTrue(key.startswith("placement:job:"))
+        self.add.assert_not_called()
+
+    def test_portable_wait_and_uncertain_add(self):
+        self.cfg.run.dry = False
+        self.probes["lx"] = probe_of(cap_admit="full")
+        with mock.patch.object(janus, "hrun", return_value=(0, "9", "")) as cmd:
+            self.assertEqual(self.run_job("missing", ["linux"], usb=True), "here:9\n")
+        self.assertIn("--usb", cmd.call_args.args[1])
+        self.assertIn("--needs linux", cmd.call_args.args[1])
+        queued = {"here": probe_of(pueue={"tasks": {"9": {"status": "Queued", "command": cmd.call_args.args[1]}}})}
+        self.assertTrue(janus.job_placement_findings(self.cfg, queued))
+        self.probes.clear()
+        self.add.return_value = (255, "pueue add failed: connection lost")
+        with self.assertRaisesRegex(janus.Err, "submission"):
+            self.run_job("here")
+        with self.assertRaisesRegex(janus.Err, "submission"):
+            self.run_job("here")
+        self.add.assert_called_once()
+        self.assertTrue(any("submission" in txt for _, txt in janus.job_placement_findings(self.cfg, queued)))
+
+    def test_queue_wrapper_resolves_after_dispatch_and_refusal_resolves_after_retry(self):
+        self.cfg.run.dry = False
+        self.cfg.jput(janus.MARKS, {n: {"mark": "gone"} for n in self.cfg.hosts})
+        with self.assertRaisesRegex(janus.Err, "no available coordinator"):
+            self.run_job("big")
+        self.assertEqual(len(janus.job_placement_findings(self.cfg, {})), 1)
+        self.cfg.jput(janus.MARKS, {})
+        self.probes.update({n: probe_of(cap_admit="full") for n in self.cfg.hosts})
+        with mock.patch.object(janus, "hrun", return_value=(0, "9", "")):
+            self.assertEqual(self.run_job("big"), "here:9\n")
+        waiting, = (self.cfg.f("runs") / "jobs").glob("*.pending")
+        self.assertTrue(waiting.stem.startswith("place-"))
+        self.probes.clear()
+        with mock.patch.dict(os.environ, {"JANUS_WRAP": waiting.stem}):
+            self.assertEqual(self.run_job("big", ["none"], place_wait=True), "big:17\n")
+        self.assertFalse(waiting.exists())
+        self.assertEqual(list((self.cfg.f("runs") / "jobs").glob("*.pending")), [])
+
+    def test_project_root_is_copied_only_to_an_explicit_destination(self):
+        self.assertIn("host here,", self.run_job("removed", wt=str(self.cfg.root)))
+        self.assertIn("host lx,", self.run_job("lx", wt=str(self.cfg.root)))
+        with mock.patch.dict(os.environ, {"JANUS_LOCAL_TREE_ONLY": "1"}):
+            self.assertIn("host here,", self.run_job("lx", wt=str(self.cfg.root)))
+            self.cfg.run.dry = False; self.cfg.run.ro = False
+            self.probes["here"] = probe_of(cap_admit="full")
+            with mock.patch.object(janus, "hrun", return_value=(0, "9", "")) as cmd:
+                self.run_job("lx", wt=str(self.cfg.root))
+            self.assertIn("JANUS_LOCAL_TREE_ONLY=1", cmd.call_args.args[1])
+
+    def test_preparation_failure_tries_next_host_before_adding_any_task(self):
+        from janus.actions import jobs
+        self.cfg.run.dry = False
+        with mock.patch.object(jobs, "write_cap", side_effect=[(255, "", ""), (0, "", "")]):
+            self.assertEqual(self.run_job("big", ["linux"]), "lx:17\n")
+        self.add.assert_called_once()
+        self.assertEqual(list((self.cfg.f("runs") / "jobs").glob("*.pending")), [])
+
+    def test_uncertain_add_recovered_by_its_own_task(self):
+        self.cfg.run.dry = False
+        self.add.return_value = (0, "")
+        with self.assertRaisesRegex(janus.Err, "submission"):
+            self.run_job("lx")
+        pending, = (self.cfg.f("runs") / "jobs").glob("*.pending")
+        task = {"status": "Running", "command": f"bash /runs/{pending.stem}.sh", "label": janus.tag(self.cfg, "run:worktree")}
+        visible = {"lx": probe_of(pueue={"tasks": {"8": task}})}
+        self.assertEqual(janus.job_placement_findings(self.cfg, visible), [])
+        self.assertFalse(pending.exists())
+        self.assertEqual(json.loads(pending.with_suffix(".json").read_text())["task"], "8")
+        self.assertEqual(len(janus.job_placement_findings(self.cfg, {})), 1)
+        self.add.assert_called_once()
+
+    def test_completed_history_does_not_turn_into_a_finding(self):
+        self.cfg.run.dry = False
+        self.run_job("here")
+        rec, = (self.cfg.f("runs") / "jobs").glob("*.json")
+        down = {"here": {"ok": False}}
+        stale = probe_of(observed_at=0, pueue={"tasks": {"17": {"command": "bash /runs/old.sh", "status": {"Done": {"result": "Success"}}}}})
+        janus.job_placement_findings(self.cfg, {"here": stale})
+        self.assertEqual(len(janus.job_placement_findings(self.cfg, down)), 1)
+        tasks = {"17": {"status": {"Done": {"result": "Success"}}, "command": f"bash /runs/{rec.stem}.sh"}}
+        self.assertEqual(janus.job_placement_findings(self.cfg, {"here": probe_of(pueue={"tasks": tasks})}), [])
+        self.assertTrue(rec.exists())
+        self.assertTrue((self.cfg.f("runs") / "busy" / rec.stem).exists(), "tidy locates the job history through this record")
+        self.assertEqual(janus.job_placement_findings(self.cfg, down), [])
+
 
 class CpuScheduling(unittest.TestCase):
     """Owner rule after two broad runs held 7 cores for 3 h while short jobs waited 4 h: learned CPU per class and a cap at it,
@@ -155,6 +363,7 @@ class CpuScheduling(unittest.TestCase):
         a = lambda cmd, broad=None: type("A", (), {"host": "here", "needs": None, "lane": "jobs", "unit": None, "wt": str(self.d / "wt"), "subdir": None,
                                                  "usb": False, "priority": 0, "no_wait": True, "allow_unmerged": True, "broad": broad, "command": [cmd]})()
         self.cfg.run.dry = True
+        self.enterContext(mock.patch.object(janus, "probe", return_value=probe_of()))
         with self.assertRaises(janus.Err) as e: janus.cmd_run(self.cfg, a("cargo test --workspace"))
         self.assertIn("--broad", str(e.exception))
         import io, contextlib

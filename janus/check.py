@@ -3,7 +3,7 @@
 Findings are derived from what is observed now (findings/__init__.py): nothing is acknowledged, nothing is stored as "open since",
 and a finding is gone when its condition is. status is the same pass printed as a state view."""
 import contextlib, json
-from janus.actions.jobs import slots
+from janus.actions.jobs import LANES, job_state, slots
 from janus.actions.lifecycle import fetch_remote_outputs, sync_remote_outputs   # sync a remote report before judging parked/orphan
 from janus.backlog import backlog_cfg, checklist_line, checklist_totals, ready_work
 from janus.beads import Beads
@@ -13,8 +13,10 @@ from janus.findings import finding
 from janus.findings.hosts import host_findings, lane_findings, orphan_job_findings, pane_findings, sync_findings, tab_findings, thrash_findings, tidy_findings
 from janus.findings.units import card_findings, cap_findings, ledger_findings, spend_findings, unit_findings
 from janus.findings.work import backlog_findings, git_findings, orchestrator_findings, session_findings
+from janus.actions.jobs import job_placement_findings
+from janus.actions.launch import manual_placement_findings
 from janus.ledger import committed
-from janus.project import own_card
+from janus.project import own_card, own_label
 from janus.transcripts import card_fields
 from janus.probe import cap_line, probe_all, pueue, room
 from janus.units import all_units, herdr_agents, unit_state
@@ -42,7 +44,11 @@ def collect_findings(cfg, hs, units, ag, bd_err, bd=None, fetched=None):
     F += orphan_job_findings(cfg, hs, units, {k for k, _ in F})
     cfg.jput("running.json", {"n": running})
     F += cap_findings(cfg, units) + thrash_findings(cfg) + tidy_findings(cfg) + lane_findings(cfg, hs, units)
-    F += ledger_findings(cfg, units) + backlog_findings(cfg, hs, units) + spend_findings(cfg)
+    F += job_placement_findings(cfg, hs)
+    if not bd_err: F += manual_placement_findings(cfg, hs, units)
+    F += ledger_findings(cfg, units)
+    if not bd_err: F += backlog_findings(cfg, hs, units)   # open-unit coverage is a prerequisite for a dispatch plan
+    F += spend_findings(cfg)
     F += orchestrator_findings(cfg) + git_findings(cfg) + session_findings(cfg)
     return [finding(k, t) for k, t in F]
 
@@ -68,8 +74,21 @@ def status_text(cfg, hs, units, F):
                  + f" | {int((now() - u.get('started', now())) / 60)}m | {u.get('verdict') or 'no verdict'}"
                  + (f" | {u['commits_since']} commit(s) since launch" if u.get("commits_since") and not u.get("verdict") else ""))
     if not units: L.append("- none")
-    try: rd = ready_work(cfg); L.append("Queue: " + (", ".join(i.get("title", "")[:40] for i in rd[:8]) or "empty"))
-    except Err as e: L.append(f"Queue: unavailable ({e})")
+    try: rd = ready_work(cfg); L.append("Ready work: " + (", ".join(i.get("title", "")[:40] for i in rd[:8]) or "empty"))
+    except Err as e: L.append(f"Ready work: unavailable ({e})")
+    jobs = []
+    for host, p in hs.items():
+        tasks = (p.get("pueue") or {}).get("tasks") if p.get("ok") else None
+        if tasks is None:
+            jobs.append(f"{host}: queue unavailable")
+            continue
+        for tid, task in tasks.items():
+            label = own_label(cfg, task)
+            if label is None or task.get("group") not in LANES: continue
+            ref = f"{host}:{tid}"
+            state, _ = job_state(hs, ref)
+            if state != "done": jobs.append(f"{ref} {label} {state}")
+    L.append("Jobs: " + (", ".join(jobs) or "empty"))
     if backlog_cfg(cfg).get("file"): L.append(checklist_line(checklist_totals(cfg, units), cfg.run.briefless, cfg.run.held))   # the same totals as janus report
     for n, pv in cfg.prov.items():
         if "cap_usd" in pv: L.append(f"Spend {n}: ${committed(cfg, pv):.2f} of ${pv['cap_usd']}")

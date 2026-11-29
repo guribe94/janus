@@ -5,13 +5,13 @@
 
 [project]
 name = "myproject"
+# fallback_hosts = ["laptop", "server"]  # allowed alternatives for a portable unit job when its assigned build host is unavailable
 # id = "myproject"        # the project id every job, tmux session and card janus creates carries (default: name); on a machine
                          # shared by several janus projects each sees and acts on its own items only. Unique per machine.
 beads = ".janus"         # directory holding .beads/ (units, backlog); `bd init` there once
 silent_min = 30          # an agent with no board post for this long is silent
 handoff_max_kb = 16      # HANDOFF.md over this raises handoff:long (memory_max_kb, default 48: memory:long); both load whole at every start
 reset_tokens = 150000    # context size at which the Stop hook asks for the handoff and the session is reset
-unreachable_min = 20
 
 [paths]                  # all optional: briefs, out, board_dir and worktrees default to folders under .janus
 # checklist = "STATUS.md"           # the project's status checklist: `janus backlog import` reads it
@@ -78,6 +78,7 @@ min_disk_gb = 20
 
 # A Linux build server (uncomment and adjust; `./install --hosts-only` puts pueue there, no sudo):
 # [hosts.server]
+# defer_fallback_during_usb = true  # keep redirected jobs off this host while hardware work is queued or running
 # ssh = "me@server.lan"
 # arch = "x86_64"          # aarch64 or x86_64: picks pueue's static binary
 # ram_gb = 16
@@ -188,8 +189,8 @@ down_after_min = 30      # a host that has not answered this long is stranded: j
 # [capacity.classes]     # optional: class name = regex over the job's command (default: its first command words)
 # rust_test = "cargo (test|nextest)"
 
-[fill]                   # janus fill: ready backlog units with an ITEM: <id> brief, by priority, up to capacity and budget
-watcher = false          # true: the watcher runs janus fill when check finds idle-with-backlog (owner: "launch within capacity")
+[fill]                   # janus fill: ready checklist items or ordinary beads with an ITEM: <id> brief, by priority, up to capacity and budget
+watcher = false          # true: the watcher runs janus fill when ready, briefed work fits (owner: "launch within capacity")
 every_min = 10
 # repo = "app"           # the repository fill makes each unit's worktree from, relative to the project folder: it may be nested in it (the
 #                        # project folder need not be a Git root); a brief's REPO: <path> line wins. Unset: the project folder if it is

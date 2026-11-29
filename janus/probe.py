@@ -77,6 +77,7 @@ def probe(name, h, ro=True, cfg=None):
     lib = cap_lib(cfg, name, h) if cfg else ""
     script = PROBE % {"bin": h.get("bin", ""), "root": qp(h.get("root", "/")), "pueue": pueue(h), "extra": probe_extra(h),
                                 "rd": qp(h["_rd"]), "ro": "1" if ro else "", "cap": lib or "cap_report() { :; }"}
+    observed_at = now()
     rc, o, e = hrun(h, script, timeout=25)
     # Row 234: ssh's own failure (255) may be the shared master connection's (mux_client_request_session: send fds failed) while
     # the host answers a fresh connection: ask once more without the master before calling the host unreachable.
@@ -92,6 +93,7 @@ def probe(name, h, ro=True, cfg=None):
         else: p[k] = v
     p["reports"] = dict(x.split(" ", 1) for x in p.pop("report") if " " in x)   # unit -> its remote report's mtime
     p["pueue"] = queue_snapshot(pj)
+    p["observed_at"] = observed_at
     return p
 
 def discover(name, h):
@@ -116,8 +118,8 @@ def host_facts(cfg, refresh=False):
 
 def probe_all(cfg):
     with cf.ThreadPoolExecutor(8) as ex:   # check refreshes the discovery (beside the probes) once it is older than discover_h
-        fut = ex.submit(host_facts, cfg, "stale"); ps = list(ex.map(lambda kv: probe(*kv, ro=cfg.run.ro, cfg=cfg), cfg.hosts.items())); fut.result()
-    d = {p["name"]: p for p in ps}
+        fut = ex.submit(host_facts, cfg, "stale"); ps = list(ex.map(lambda kv: probe(*kv, ro=cfg.run.ro, cfg=cfg), cfg.hosts.items())); discovered = fut.result()
+    d = {p["name"]: {**p, "facts": discovered.get(p["name"])} for p in ps}
     un = cfg.jget("hosts.json"); mk = cfg.jget(MARKS)
     for n, p in d.items():
         if p["ok"]: un.pop(n, None)

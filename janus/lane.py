@@ -127,10 +127,12 @@ def main(argv):
         why = broad_why(cmd, c["patterns"], c["broad_min"], cls, secs)
     broad, no = broad_decision(why, pol, c.get("rigor"), broad)
     if no: print(f"lane: refused: {no}", file=sys.stderr); return 2
-    jid = f"{unit}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}"
+    base = f"{unit}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}"
+    suffix = "-usb" if usb else ""
+    jid = base + suffix
     os.makedirs(rd, exist_ok=True)
     n = 1
-    while os.path.exists(f"{rd}/{jid}.cmd"): n += 1; jid = f"{unit}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}-{n}"   # two lanes in one second never share files
+    while os.path.exists(f"{rd}/{jid}.cmd"): n += 1; jid = f"{base}-{n}{suffix}"   # two lanes in one second never share files
     with open(f"{rd}/{jid}.cmd", "w") as f: f.write(cmd + "\n")
     script = c[("script_usb" if usb else "script") + ("_broad" if broad else "")].replace("__JID__", jid)
     clean = 'env -i HOME="$HOME" USER="$USER" ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} LANG="${LANG:-C.UTF-8}" '
@@ -138,7 +140,7 @@ def main(argv):
     if rc: print(f"lane: {tid}", file=sys.stderr); return 125
     # the host keeps the job's record beside its files (janus collect brings <jid>.* back), as `janus run` keeps one in the project
     with open(f"{rd}/{jid}.json", "w") as f:
-        json.dump({"host": c["host"], "task": tid, "lane": "jobs", "unit": unit, "wt": c["wt"], "cmd": cmd, "pinned": True, "broad": broad, "at": int(time.time())}, f)
+        json.dump({"host": c["host"], "task": tid, "lane": "jobs", "unit": unit, "wt": c["wt"], "cmd": cmd, "pinned": True, "usb": usb, "broad": broad, "at": int(time.time())}, f)
     print(f"lane: queued {c['host']}:{tid} ({jid})" + (f", broad ({broad}): low priority" if broad else ""), file=sys.stderr)
     if det: print(f"{c['host']}:{tid}"); return 0
     subprocess.call(["sh", "-c", f"{c['pueue']} wait -q {int(tid)}"])

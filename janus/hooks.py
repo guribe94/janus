@@ -129,14 +129,14 @@ def strip_wrappers(w):
         break
     return w
 
-def segments(text):
+def segments(text, *, separators=False):
     """Split parsed words into command segments, with the redirection targets of each."""
     segs, cur, redir, w = [], [], [], words_of(text)
     i = 0
     while i < len(w):
         t = w[i]
         if t in (";", "&&", "||", "|", "&", "(", ")", ";;", "|&", "&;"):
-            if cur or redir: segs.append((cur, redir))
+            if cur or redir: segs.append((cur, redir, t) if separators else (cur, redir))
             cur, redir = [], []; i += 1; continue
         if re.fullmatch(r"\d*(>|>>|>\||&>|&>>)", t) or (t.endswith(">") and set(t) <= set("0123456789&>|")):
             if i + 1 < len(w) and not w[i + 1] in ("&",):
@@ -147,7 +147,7 @@ def segments(text):
         if t in (">&", "<&", "<", "<<", "<<<", "<<-", "<>"): i += 2; continue
         if re.fullmatch(r"\d*>&\d*-?|\d*<&\d*-?", t): i += 1; continue
         cur.append(t); i += 1
-    if cur or redir: segs.append((cur, redir))
+    if cur or redir: segs.append((cur, redir, "") if separators else (cur, redir))
     return segs
 
 def write_ok(cfg, cwd, tgt, ok_dirs):
@@ -175,11 +175,38 @@ def inplace_files(b, args):
 
 def edit_ok(cwd, f, ok_dirs):
     """f (relative to cwd) is inside a path the orchestrator may edit (edit_ok_dirs), as the Edit tool's own rule reads it."""
-    if f.startswith("$"): return False
+    if any(c in f for c in "$*?[]`") or "__SUBST__" in f: return False
     p = Path(os.path.expanduser(f)); p = (p if p.is_absolute() else Path(cwd) / p).resolve()
     return any(p == o or o in p.parents for o in ok_dirs)
 
-def judge_words(cfg, w, cwd, ok_dirs, remote, depth):
+def bound_brief_targets(cfg, cwd, f, binding):
+    """An edit immediately following a literal assignment or for header can have a finite set of targets."""
+    if not binding: return False
+    name, values = binding
+    variable = re.compile(r"\$(?:" + name + r"(?!\w)|\{" + name + r"\})")
+    if not variable.search(f): return False
+    briefs = cfg.p("briefs", "briefs").resolve()
+    return all(edit_ok(cwd, variable.sub(value, f), [briefs]) for value in values)
+
+
+def edit_binding(previous, before, after, words, text):
+    """Only the next command may use the binding. Conditional or dynamic assignments prove nothing."""
+    if not previous or after not in (";", "&&"): return None
+    if len(previous) >= 4 and previous[0] == "for" and previous[2] == "in" and words[:1] == ["do"]:
+        name, values = previous[1], previous[3:]
+    elif len(previous) == 1 and "=" in previous[0] and before in ("", ";"):
+        name, value = previous[0].split("=", 1)
+        values = [value]
+    else: return None
+    if not re.fullmatch(r"[A-Za-z_]\w*", name) or not all(re.fullmatch(r"[A-Za-z0-9_./-]+", v) and v != "__SUBST__" for v in values):
+        return None
+    # Quoted and escaped dollars can denote literal filenames. Do not substitute those as variables.
+    if "\\$" in text or any("$" + name in m[0] or "${" + name + "}" in m[0] for m in QUOTED_TEXT.finditer(text) if m[0].startswith("'")):
+        return None
+    return name, values
+
+
+def judge_words(cfg, w, cwd, ok_dirs, remote, depth, binding=None):
     w = strip_wrappers(w)
     if not w: return None
     b = os.path.basename(w[0]); args = w[1:]
@@ -195,13 +222,14 @@ def judge_words(cfg, w, cwd, ok_dirs, remote, depth):
             i += 2 if re.fullmatch(r"-[bcDEeFIiJLlmOoPpQRSWw]", args[i]) else 1
         rest = args[i + 1:]
         return judge(cfg, " ".join(rest), cwd, ok_dirs, True, depth + 1) if rest else None
+    if b == "diskutil" and args[:1] in (["list"], ["info"]): return None
     if b in DESTRUCT: return DESTRUCT[b]
     if b in ("mkfs",) or b.startswith("mkfs."): return "mkfs"
     if b == "rm" and any(x in ("-r", "-R", "--recursive") or (re.fullmatch(r"-[A-Za-z]+", x) and re.search(r"[rR]", x)) for x in args if x != "--"):
         return "rm -r by hand"
     if (b == "sed" and any(x.startswith("--in-place") or re.fullmatch(r"-[A-Za-z]*i\S*", x) for x in args)) or (b == "perl" and any(re.fullmatch(r"-\w*i\S*", x) for x in args)):
         fs = inplace_files(b, args)   # judged as the Edit tool is: every file inside a path the orchestrator may edit (a brief, .janus)
-        if remote or not fs or not all(edit_ok(cwd, f, ok_dirs) for f in fs): return "in-place edit"
+        if remote or not fs or not all(edit_ok(cwd, f, ok_dirs) or bound_brief_targets(cfg, cwd, f, binding) for f in fs): return "in-place edit"
     if INTERP.match(b):
         code = " ".join(args[i + 1] for i, x in enumerate(args[:-1]) if x in ("-c", "-e", "-E"))
         if INTERP_BAD.search(code): return f"destructive {b} one-liner"
@@ -330,18 +358,23 @@ def judge(cfg, c, cwd, ok_dirs, remote=False, depth=0):
     # position, over worktrees named outside quoted text; a commit message or an echo that says "while" or "worktrees" is data.
     # Only the commands inside the loop count (janus-fixes10 item 5): a `git merge` before or after a loop is not in it; a loop
     # of `janus ack` / janus read commands is allowed; file and git changes, and other janus commands, in it are refused.
-    segs = segments(text)
+    segs = segments(text, separators=True)
     wt = re.search(r"\bworktrees?\b", unquoted(text)); depth_ = 0; inloop = []
-    for w, _ in segs:
+    for w, _, _ in segs:
         sw = strip_wrappers(list(w))
         if w and w[0] in ("for", "while", "until", "select"): depth_ += 1; inloop.append(False); continue   # header (the list or condition)
         if w and w[0] == "done": depth_ = max(0, depth_ - 1); inloop.append(False); continue
         xa = any(os.path.basename(x) in ("xargs", "parallel") for x in w[:3])   # strip_wrappers drops xargs itself
         inloop.append(depth_ > 0 or xa)
-    for k, (w, redir) in enumerate(segs):
+    for k, (w, redir, separator) in enumerate(segs):
         if w and w[0] == "cd" and len(w) > 1 and not remote: cwd = str((Path(cwd) / os.path.expanduser(w[1])).resolve())
         if w and w[0] in ("for", "case", "select", "function", "in"): continue
-        why = judge_words(cfg, w, cwd, ok_dirs, remote, depth)
+        binding = None
+        if k and any("$" in arg for arg in w):
+            previous, prev_redir, after = segs[k - 1]
+            if not prev_redir:
+                binding = edit_binding(previous, segs[k - 2][2] if k > 1 else "", after, w, text)
+        why = judge_words(cfg, w, cwd, ok_dirs, remote, depth, binding)
         if why: return why
         if not remote:
             for t in redir:
@@ -385,6 +418,8 @@ def pretool_why(cfg, d):
     c = ti.get("command") if isinstance(ti, dict) else None
     if c is None and isinstance(ti, dict): c = ti.get("cmd")
     if c is None: return None
+    if isinstance(ti.get("workdir"), str) and ti["workdir"]:
+        cwd = str((Path(cwd) / ti["workdir"]).resolve())
     c = shlex.join(c) if isinstance(c, list) and not (len(c) >= 3 and c[0] in SHELLS and c[1] in ("-c", "-lc")) else (c[2] if isinstance(c, list) else c)
     return judge(cfg, c, cwd, ok)
 
@@ -403,7 +438,7 @@ def ctx(ev, text): out({"hookSpecificOutput": {"hookEventName": ev, "additionalC
 def block(reason): out({"decision": "block", "reason": reason})
 
 AGENT_VERDICT = re.compile(r"^[\s*>-]*VERDICT:\s*(DONE|BLOCKED|FAILED)\b")
-AGENT_WAIT = re.compile(r"^[\s*>-]*[Ww](?i:aiting)\b\**:?\s*\S")   # the PARK_RULE line (units.WAIT_RX, one shape)
+
 
 def agent_hook(ev, d):
     """The Stop hook of a unit agent. It allows a stop that is (a) finished — a VERDICT line and the real exit codes, line 1 no
@@ -415,12 +450,13 @@ def agent_hook(ev, d):
     except OSError: t = ""
     lines = t.splitlines()
     verdict = [i for i, l in enumerate(lines) if AGENT_VERDICT.match(l)]
-    waiting = [i for i, l in enumerate(lines) if AGENT_WAIT.match(l)]
+    from janus.units import park_jobs
+    waiting, _ = park_jobs(None, t)   # remote hooks have the report, but no coordinator config
     # finished: a VERDICT line and the real exit codes (janus reads the last VERDICT line; line 1 stays PENDING until then)
     if verdict and re.search(r"exit(\s+code)?s?\b", t, re.I): return
     if verdict and not R.get(os.environ.get("JANUS_RIGOR", ""), {}).get("exits", True): return   # a level that runs nothing has no exit codes
     # parked (PARK_RULE): the last 'WAITING <job ids>' line is newer than any verdict line
-    if waiting and (not verdict or waiting[-1] > verdict[-1]): return
+    if waiting is not None and (not verdict or waiting > verdict[-1]): return
     # One reminder at most: the runtime re-fires Stop with stop_hook_active once the hook has blocked, and then it passes. A stop
     # is never trapped (an agent that waits for a clarification must be able to end its turn).
     if d.get("stop_hook_active"): return

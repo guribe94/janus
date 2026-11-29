@@ -1,8 +1,8 @@
 """Findings about work in flight: ready backlog that would fit, the project's own git state, the watcher's health."""
-from janus.actions.backlog import brief_dir, fill_candidates, fill_plan
-from janus.backlog import backlog_cfg, backlog_issues, item_progress, norm_item
+from janus.actions.backlog import brief_dir, fill_candidates, fill_plan, review_text
+from janus.backlog import backlog_cfg, work_issues, work_item, item_holds, item_progress, norm_item
 from janus.units import all_units
-from janus.context import Err, sh
+from janus.context import Err, now, sh
 from janus.ledger import route_unusable
 from janus.memory import long_texts
 from janus.platform import watcher_loaded, watcher_service
@@ -24,36 +24,53 @@ def backlog_findings(cfg, hs, units):
     (ready items without a usable brief, by id: the orchestrator writes them), backlog:held (briefed units that do not fit now) and
     backlog:blocked (ready items bd ready does not list: a beads dependency). The selection is fill's own (fill_candidates)."""
     b = backlog_cfg(cfg)
-    if not b.get("file"): return []
-    try: iss = backlog_issues(cfg)
-    except Err: return []
-    if not iss: return [("backlog:import", f"the checklist {b['file']} is not in beads: janus backlog import")]
+    try: iss = work_issues(cfg)
+    except Err as e: return [("dispatch:beads", f"Cannot read project work to select a safe launch: {e}")]
     F = []; missing, blocked, held = [], [], []
-    try: cands = fill_candidates(cfg, units, missing=missing, blocked=blocked, held=held)
-    except Err: return F
+    if b.get("file") and not any(ref.startswith("backlog:") for ref in iss):
+        F.append(("backlog:import", f"the checklist {b['file']} is not in beads: janus backlog import"))
+    reviews = {}; holds = item_holds(cfg, iss, reviews=reviews); seen = set()
+    for ref, issue in iss.items():
+        item = work_item(ref); k = norm_item(item); review = reviews.get(k)
+        if k in seen or k not in holds or issue.get("status") not in ("open", "in_progress") or review and review[0] > now(): continue
+        seen.add(k)
+        F.append((f"hold-review:{item}", f"{item} is held ({holds[k]}): {review_text(review)}. Review the blocker, then release "
+                  f"(janus backlog set {item} hold=off) or renew the hold with --review-at. It stays held until released."))
+    bad_names = []
+    try: cands = fill_candidates(cfg, units, launch=True, missing=missing, blocked=blocked, held=held, refusals=bad_names)
+    except Err as e:
+        if not iss and any(k == "backlog:import" for k, _ in F): return F
+        return F + [("dispatch:beads", f"Cannot verify eligible work for dispatch: {e}")]
     # an item with no brief waiting, no open unit and at least one unit closed DONE: finished work the item still waits to be closed on
     prog = item_progress(cfg, list(all_units(cfg).values()), iss)
     done = [i for i in missing if (p := prog.get(norm_item(i))) and p["done"] and not p["open"]]
     for i in done:
         p = prog[norm_item(i)]
-        F.append((f"backlog:done:{i}", f"all {p['closed']} closed unit(s) of {i} ended and {len(p['done'])} landed DONE (newest {p['done'][0]}); no unit is open and no brief "
-                  f"waits for it: close it (janus backlog set {i} status=DONE --unit {p['done'][0]}) or brief what is left"))
+        close = f"janus backlog set {i} status=DONE --unit {p['done'][0]}" if f"backlog:{i}" in iss else f"janus bead close {i} --reason <acceptance>"
+        blocked_note = f"; {len(p['blocked'])} reported BLOCKED or FAILED (newest {p['blocked'][0]})" if p["blocked"] else ""
+        F.append((f"backlog:done:{i}", f"{len(p['done'])} of {p['closed']} closed unit(s) for {i} reported DONE (newest {p['done'][0]}){blocked_note}. "
+                  f"No unit is open and no usable brief waits. Verify the whole item against its acceptance criteria and published evidence. "
+                  f"If accepted, run {close}; otherwise brief the remaining work."))
     missing = [i for i in missing if i not in done]
     cfg.run.briefless = missing; cfg.run.held = held   # held: named by status only, never a dispatch finding
-    if missing: F.append(("idle-with-backlog:nobrief", f"{len(missing)} ready backlog item(s) have no usable brief: {', '.join(missing[:12])}{'...' if len(missing) > 12 else ''}; "
+    if missing: F.append(("idle-with-backlog:nobrief", f"{len(missing)} ready work item(s) have no usable brief: {', '.join(missing[:12])}{'...' if len(missing) > 12 else ''}; "
                           f"write {brief_dir(cfg)}/<unit>.md with an ITEM: <id> line (janus fill launches it), or janus backlog set <id> hold=<reason>"))
-    if blocked: F.append(("backlog:blocked", f"{len(blocked)} ready backlog item(s) wait on a beads dependency (bd ready does not list them): {', '.join(blocked[:12])}"))
+    if blocked: F.append(("backlog:blocked", f"{len(blocked)} ready work item(s) wait on a beads dependency (bd ready does not list them): {', '.join(blocked[:12])}"))
+    F.extend((f"dispatch:{name}", f"{name} [{item}] cannot launch: {reason}") for name, item, reason in bad_names)
     if not cands: return F
-    pinned = []; plan, stops = fill_plan(cfg, hs, units, cands=cands, pinned=pinned)
-    for name, item, h in pinned:   # its brief or [placement] names a host that is down: not moved for it (a pin is usually hardware)
-        F.append((f"backlog:pinned:{name}", f"{name} [{item}] is pinned to {h}, which is down: it waits for {h}; to run it elsewhere change its brief's TEST-HOST or [placement], or bring {h} back"))
+    placements, refusals = [], []
+    plan, stops = fill_plan(cfg, hs, units, cands=cands, placements=placements, refusals=refusals)
+    for name, item, reason in refusals:
+        F.append((f"dispatch:{name}", f"{name} [{item}] cannot launch: {reason}"))
+    for name, item, reason in placements:
+        F.append((f"placement:{name}", f"{name} [{item}] has no feasible placement: {reason}"))
     if plan:
         per = {}
         for x in plan: per[x[3]] = per.get(x[3], 0) + 1
-        F.append(("idle-with-backlog", f"{len(plan)} ready backlog unit(s) with briefs fit now ({', '.join(f'{k}: {v}' for k, v in per.items())}): "
+        F.append(("idle-with-backlog", f"{len(plan)} ready unit(s) with briefs fit now ({', '.join(f'{k}: {v}' for k, v in per.items())}): "
                   + ", ".join(x[0] for x in plan[:6]) + ("..." if len(plan) > 6 else "") + "; janus fill"))
-    held = [x[4] for x in cands if x[4] not in {p[0] for p in plan} | {p[0] for p in pinned}]
-    if held: F.append(("backlog:held", f"{len(held)} ready backlog unit(s) with briefs do not launch now ({', '.join(held[:6])}): " + "; ".join(stops)[:300]))
+    held = [x[4] for x in cands if x[4] not in {p[0] for p in plan} | {p[0] for p in placements + refusals}]
+    if held: F.append(("backlog:held", f"{len(held)} ready unit(s) with briefs do not launch now ({', '.join(held[:6])}): " + "; ".join(stops)[:300]))
     return F
 
 ORCH_WAIT = 3   # watcher passes an unregistered orchestrator is tolerated

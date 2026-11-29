@@ -29,7 +29,8 @@ class ResultCache(unittest.TestCase):
                 return (0, str(exits[len(self.queued) - 1]), "") if self.queued else (1, "", "")
             return 0, "", ""
         buf = io.StringIO()
-        with mock.patch.object(janus, "hrun", fake_hrun), mock.patch.object(janus, "tree_guard", lambda *a, **k: None), \
+        with mock.patch.object(janus, "probe", return_value={"ok": True, "pueue": {"tasks": {}}}), \
+             mock.patch.object(janus, "hrun", fake_hrun), mock.patch.object(janus, "tree_guard", lambda *a, **k: None), \
              mock.patch.object(janus, "ensure_lanes", lambda h, cfg: ""), mock.patch.object(janus, "write_cap", lambda *a, **k: (0, "", "")), \
              mock.patch.object(janus, "host_facts", lambda cfg, refresh=False: {"here": {"os": "linux", "arch": "x86_64", "features": [], "devices": []}}), \
              mock.patch.object(janus, "finish_job", lambda cfg, hn, h, tid, jid, quiet=False: exits[int(tid) - 1]), \

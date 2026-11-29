@@ -3,10 +3,10 @@ acts, tidy and disk. Observations only: each clears when the condition does; not
 import functools, re, time
 from janus.actions.jobs import LANES, job_of, job_progress, lane_age, lane_stall, lane_wait, orphan_jobs, slots
 from janus.project import label_owner, own_label, project_id, tmux_name, unit_tmux, untagged
-from janus.backlog import STRANDED, backlog_issues, ready_work, stranded_status
+from janus.backlog import STRANDED, backlog_issues, stranded_status
 from janus.board import board_script
 from janus.msgboard import STALE_MIN
-from janus.cap import build_room, capv, host_cap
+from janus.cap import capv, host_cap
 from janus.context import Err, JANUS_SELF, fl, projects, ts, now
 from janus.platform import launchd_exports
 from janus.probe import host_liveness, margins, room
@@ -114,17 +114,13 @@ def other_projects(cfg):
 RELEASE_RX = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}")   # an installed release's folder name (a checkout has no release to compare)
 
 def host_findings(cfg, hs, units):
-    """host:, host:<h>:gone, duplicate:, margin:, idle:<host>, pressure:, scheduler:, orphan:job: and orphan:tmux: from each host's probe."""
+    """host:, host:<h>:gone, duplicate:, margin:, pressure:, scheduler:, orphan:job: and orphan:tmux: from each host's probe."""
     F = []; names = {u["name"] for u in units}; un = cfg.jget("hosts.json")
     orch_pid = (cfg.f("session_pid").read_text().split() or [""])[0] if cfg.f("session_pid").exists() else ""   # the orchestrator is not flagged
     others = other_projects(cfg); orch = {orch_pid, *(o for _, o in others)} - {""}; pid_self = project_id(cfg)
     def other_root(r):   # under another listed project (the deepest listed root holding r is not this project)
         hold = [x for x in [str(cfg.root.resolve())] + [x for x, _ in others] if r == x or r.startswith(x.rstrip("/") + "/")]
         return bool(hold) and max(hold, key=len) != str(cfg.root.resolve())
-    ready = []   # the ready work an agent could be launched on (titles), not every ready bead
-    try: ready = [str(i.get("title", ""))[:40] for i in ready_work(cfg)]
-    except Err: pass
-    work = f"{len(ready)} ready non-backlog beads work item(s) have no unit ({'; '.join(ready[:3])}{'...' if len(ready) > 3 else ''}; backlog items are janus fill's)"
     live = host_liveness(cfg, un=un); byname = {u["name"]: u for u in units}
     for n, p in hs.items():
         st, _ = live.get(n, ("up", None)); there = [u for u in units if u.get("host") == n]
@@ -161,10 +157,6 @@ def host_findings(cfg, hs, units):
         if mg or low:   # the key names the kinds (load, memory, disk), so an ack of one never hides another (H12)
             kinds = sorted({w.split()[0] for w in mg} | ({"memory"} if low else set()))
             F.append((f"margin:{n}:{'+'.join(kinds)}", f"host {n} over its margins: {'; '.join(mg) or why}; launch elsewhere, or free it (janus tidy for disk)"))
-        # idle means fill would launch there now: agent room (room) and a build reservation (build_room), the two checks fill makes
-        elif r > 0 and ready and build_room(cfg, n, hc)[0]: F.append((f"idle:{n}", f"host {n} has room for {r} and {work}: janus launch one an agent should do, or close or relabel it"))
-        elif ready and (p.get("cap_pause") or "").strip():   # skill-fix52: the waiting work is said with the pause, never dropped
-            F.append((f"idle:{n}", f"host {n} takes no work while its admission is paused ({p['cap_pause'].strip()}), and {work}: launch on another host, or when it clears"))
         if hc["pause"]:   # back-pressure (janus-fixes8 item 2): reported, never acted on by killing
             F.append((f"pressure:{n}", f"host {n} admission PAUSED ({hc['pause']}): new jobs wait; its {hc['rj']} running job(s) are not killed; it resumes below the limits; place new work on another host meanwhile; it holds " + queue_waits(cfg, n, p)))
         # one scheduler per host (item 1): any other job-running process, or an old queue that still runs or holds work

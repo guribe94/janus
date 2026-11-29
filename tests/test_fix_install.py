@@ -357,7 +357,7 @@ class Item2ResumeGuard(unittest.TestCase):
         janus.herdr_agents = lambda cfg: {}
         janus.unit_state = lambda x, hs, ag: kw.get("state", "gone")
         janus.job_state = lambda hs, j: (kw.get("job", "done"), "")
-        janus.waiting_line_jobs = lambda cfg, x: kw.get("jobs", ["here:9"])
+        janus.waiting_line_jobs = lambda cfg, x, hs=None: kw.get("jobs", ["here:9"])
         janus.resume_unit = lambda cfg, x, msg, budget=None: (self.calls.append(("resume", msg, budget)), "resumed")[1]
         a = type("A", (), {"unit": u["name"], "message": kw.get("message", "go"), "force": kw.get("force", False),
                            "budget": kw.get("budget"), "runtime": None, "here": False})()
@@ -652,7 +652,7 @@ class Item12NewWorktree(unittest.TestCase):
         import argparse
         base = dict(unit=unit, kind="implement", tier="normal", host="here", model="m", brief=None, cwd=None, budget=None,
                     test_host=None, allow_main=True, of=None, report=None, resume_of=None, item=None,
-                    probes={"here": {"name": "here", "ok": True, "avail_mb": "64000", "disk_gb": "100", "load": "0"}})
+                    probes={"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}})
         base.update(kw); return argparse.Namespace(**base)
 
     def test_a_refused_launch_leaves_no_worktree_or_branch(self):

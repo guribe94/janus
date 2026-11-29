@@ -165,7 +165,7 @@ class LaunchAndRouting(unittest.TestCase):
         self.assertIn("disabled", str(e.exception))
         b.write_text("ITEM: X1\nMODEL: m2\nbody\n"); cfg.run.dry = True
         a = argparse.Namespace(unit="u1", kind="implement", tier="normal", host="here", model=None, brief=str(b), cwd=None, budget=None, test_host=None,
-                               allow_main=True, of=None, report=None, resume_of=None, item=None, probes={"here": {"name": "here", "ok": True, "avail_mb": "64000", "disk_gb": "100", "load": "0"}})
+                               allow_main=True, of=None, report=None, resume_of=None, item=None, probes={"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}})
         with mock.patch.object(janus, "Beads", type("B", (), {"__init__": lambda s, c: None, "units": lambda s: [], "run": lambda s, *a: [], "create": lambda s, *a: "x", "save": lambda s, u: None})), \
              mock.patch.object(janus, "herdr", lambda *a, **k: None), contextlib.redirect_stdout(io.StringIO()):
             try: janus.cmd_launch(cfg, a)
@@ -405,6 +405,21 @@ class OrphansAndTheHook(unittest.TestCase):
         self.assertEqual(self.why("sed -i 's/a/b/' src/x.py"), "in-place edit")
         self.assertEqual(self.why("sed -i '' 's/a/b/' .janus/briefs/x.md src/x.py"), "in-place edit")   # every file must be allowed
         self.assertEqual(self.why("perl -pi -e 's/a/b/' /etc/hosts"), "in-place edit")
+
+    def test_disk_queries_and_statically_resolved_brief_edits(self):
+        for cmd in ["diskutil list", "/usr/sbin/diskutil info /",
+                    """B=.janus/briefs/a.md; sed -i '' 's/a/b/' "$B" """,
+                    """for b in one two; do sed -i '' 's/a/b/' ".janus/briefs/${b}.md"; done""",
+                    """for b in .janus/briefs/a.md .janus/briefs/b.md; do sed -i '' 's/a/b/' "$b"; done"""]:
+            with self.subTest(allow=cmd): self.assertIsNone(self.why(cmd))
+        for cmd in ["diskutil eraseDisk", """sed -i '' 's/a/b/' "$B" """,
+                    """for b in .janus/briefs/a.md src/b.py; do sed -i '' 's/a/b/' "$b"; done""",
+                    """sed -i '' 's/a/b/' ".janus/briefs/${unknown}.md" """]:
+            with self.subTest(refuse=cmd): self.assertIsNotNone(self.why(cmd))
+        for folder, allowed in ((self.cfg.state / "briefs", True), (self.cfg.root, False)):
+            call = {"tool_name": "exec_command", "cwd": str(self.cfg.root),
+                    "tool_input": {"workdir": str(folder), "cmd": """B=a.md; sed -i '' 's/a/b/' "$B" """}}
+            self.assertEqual(janus.pretool_why(self.cfg, call) is None, allowed)
 
     def test_the_orchestrators_own_claude_memory_is_writable_and_nothing_else_there(self):
         """Catches item 23: Write to ~/.claude/projects/<project>/memory/ was refused while a shell redirect there was allowed."""

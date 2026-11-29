@@ -16,8 +16,10 @@ MUX_REFUSED = "mux_client_request_session: session request failed: Session open 
 
 EXCL = ["--exclude", ".git", "--exclude", "target", "--exclude", ".venv", "--exclude", "node_modules"]
 
-WAKE = ("Wake ({reason}): if the owner waits for an answer, answer first; then in {root} run the operating loop: janus status, integrate and "
-        "record finished work, prepare missing briefs, fill authorized capacity, report concrete blockers.")
+WAKE = ("Wake ({reason}). An informational owner question takes this turn: use read-only evidence, answer it and end the turn. "
+        "Otherwise in {root} run janus status. Respect standby and standing owner instructions. Within authorized scope, "
+        "integrate finished work, prepare missing briefs, fill capable hosts, and review placement, holds and blockers. "
+        "Check each board answer against the report before resuming. Record the next action or review time for remaining work.")
 # after a reset or a brand-new session (it holds no state): the memory, then the handoff, both by ABSOLUTE path -- the session's
 # cwd may be outside the project root.
 WAKE_CLEAR = "read {memory} (binding instructions) and {handoff}, then " + WAKE
@@ -250,10 +252,13 @@ def writer_lock(path, wait=300):
     k = str(path); held = _HELD.get(k)
     if held: held[1] += 1
     else:
-        Path(k).parent.mkdir(parents=True, exist_ok=True); f = open(k, "a"); t0 = time.time()
+        Path(k).parent.mkdir(parents=True, exist_ok=True); f = open(k, "a"); t0 = time.time(); warn_at = t0 + 1
         while True:
             try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); break
             except BlockingIOError:
+                if time.time() >= warn_at:
+                    print(f"janus: waiting for {Path(k).name} held by {lock_owner(k) or 'another writer'}", file=sys.stderr)
+                    warn_at = float("inf")
                 if time.time() - t0 >= wait: f.close(); raise Err(f"another janus writer ({lock_owner(k) or 'the watcher or a command'}) holds {Path(k).name} for over {wait:g} s: try again")
                 time.sleep(0.2)
         held = _HELD[k] = [f, 1, time.time()]
@@ -269,21 +274,24 @@ def writer_lock(path, wait=300):
 
 @contextlib.contextmanager
 def writer_unlocked(path, wait=300):
-    """Let go of this process's hold on the writer lock for the body (the same entry stays, so the outer exits are unchanged),
+    """Let go of the writer lock for this body, including any nested unlocked reads,
     then wait up to wait seconds for it again (Err: the caller's work is done but its state not yet written)."""
     import fcntl
     k = str(path); held = _HELD.get(k)
     if not held: yield; return
-    fcntl.flock(held[0], fcntl.LOCK_UN); held[0].close()
+    _HELD.pop(k); fcntl.flock(held[0], fcntl.LOCK_UN); held[0].close()
     try: yield
     finally:
-        f = open(k, "a"); t0 = time.time()
+        f = open(k, "a"); t0 = time.time(); warn_at = t0 + 1
         while True:
             try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); break
             except BlockingIOError:
+                if time.time() >= warn_at:
+                    print(f"janus: waiting for {Path(k).name} held by {lock_owner(k) or 'another writer'}", file=sys.stderr)
+                    warn_at = float("inf")
                 if time.time() - t0 >= wait: f.close(); raise LockLost(f"another janus writer ({lock_owner(k) or 'the watcher or a command'}) holds {Path(k).name} for over {wait:g} s; the command's remote part is done but its state is not written (check: unit:<n>:interrupted)")
                 time.sleep(0.2)
-        held[0] = f; held[2] = time.time()
+        held[0] = f; held[2] = time.time(); _HELD[k] = held
         with contextlib.suppress(OSError): Path(k + ".owner").write_text(f"{os.getpid()} {int(held[2])} janus {' '.join(sys.argv[1:3])}")
 
 LOCK_SLOW = 30   # seconds a writer may hold the lock before its hold is logged

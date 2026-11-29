@@ -1,16 +1,17 @@
 """Findings about units, boards and spend: parked units that cannot resume, board cards (blocked, question, gone, silent),
 agent caps, the provider ledgers and committed spend. Each is derived from what is observed now and clears when it clears."""
-import time
+import re, time
 from janus.actions.jobs import job_state, unit_jobs
-from janus.board import board_questions, board_rows
+from janus.backlog import has_future_hold, norm_item, unit_items
+from janus.board import board_dir, board_questions, board_rows
 from janus.context import now
 from janus.ledger import implausible, ledger_read, recost_plan, spend
 from janus.platform import herdr, herdr_text
-from janus.probe import live_units
-from janus.project import project_id
+from janus.probe import MARKS, live_units, mark_of
+from janus.project import project_id, tag, tmux_name
 from janus.rigor import review_gap
 from janus.transcripts import card_fields
-from janus.units import ENDED, all_units, busy_dead, report_untouched, unit_runs, unit_state, verdict, waiting_line_jobs
+from janus.units import ENDED, all_units, busy_dead, report_path, report_untouched, unit_runs, unit_state, verdict, waiting_line_jobs
 
 def unreconciled(cfg, pv, units):
     """[(run id, unit, budget, why)] of runs with a running row and no done row whose agent is gone: the unit is closed, the run
@@ -66,17 +67,63 @@ def card_findings(cfg, names):
             F.append((f"board:{card}:silent", f"{card}{tag} silent over {cfg.silent // 60} min on the board: read its report or transcript (janus transcript), then janus send {card} <text>"))
     return F
 
+def blocker_review(cfg, u):
+    items = sorted(unit_items(cfg, [u]))
+    if not items or all(has_future_hold(cfg, item) for item in items): return []
+    # Recorded board answers can authorize one step and explicitly reserve the next for the owner.
+    # Point at the original decision; treating "answered" as permission to restart would undo that scope.
+    directions = board_dir(cfg) / "to" / (u["name"] + ".md")
+    try: answered = re.search(r"^- [\d-]+ [\d:]+ \[(q\d+(?:,q\d+)*)\]", directions.read_text(errors="replace"), re.M)
+    except OSError: answered = None
+    decision = f"; read the recorded answer to {answered[1]} in {directions}" if answered else ""
+    labels = [str(u["item"]) if item == norm_item(u.get("item")) else item for item in items]
+    return [(f"unblock:{u['name']}", f"{u['name']} holds {', '.join(labels)} while BLOCKED: read {report_path(cfg, u)}"
+             f"{decision}. Resume an authorized outstanding step with janus resume {u['name']} --message <direction>, "
+             "or record the remaining owner dependency with janus backlog set <item> hold=<reason> --review-at <time>.")]
+
+def interrupted_operation(cfg, u, mark):
+    n = u["name"]; op = mark["op"]
+    if op == "resume":
+        return (f"{n}: confirmation of its resume (pid {mark.get('pid')}) is missing. Agent state: {u['state']}. "
+                f"Read janus transcript {n} and {report_path(cfg, u)} before sending another prompt. "
+                "The watcher reconciles a newer wait on an observed job owned by this unit.")
+    if op == "launch":
+        if mark.get("phase") == "preparing":
+            return f"{n}: its launcher stopped before host startup. Run janus close {n} --abort to release the unused slot and keep its files."
+        h = u.get("host"); mc = cfg.models.get(u.get("model"), {})
+        target = (f"the agents queue on {h} for label {tag(cfg, n)}" if mc.get("kind") == "api" else
+                  f"herdr agent list for {n}" if cfg.hosts.get(h, {}).get("local") else f"tmux session {tmux_name(cfg, n)} on {h}")
+        return (f"{n}: its launch was interrupted during startup; its slot is reserved. Inspect {target} and {report_path(cfg, u)}. "
+                f"Collect any work with janus collect {n} before closing the unit or starting a successor.")
+    if u.get("removing"):
+        return f"{n}: its close was interrupted during removal. Run janus close {n} again to finish."
+    return f"{n}: its close was interrupted before removal. Run janus close {n} --abort to reopen it, or janus close {n} again."
+
+
 def unit_findings(cfg, hs, units, ag):
     """(findings, running units): each unit's state and verdict (set on it), parked:, waiting:, unit:<name>:blocked|finished|
     limit, provider:<name>."""
-    F = []; running = 0
+    F = []; running = 0; marks = cfg.jget(MARKS)
     for u in units:
         st = unit_state(u, hs, ag); v = verdict(cfg, u); u["state"] = st; u["verdict"] = v
+        if not u.get("relaunched") and not v:
+            for host in dict.fromkeys(filter(None, (u.get("host"), u.get("build")))):
+                probe = hs.get(host, {})
+                if host not in cfg.hosts or not probe.get("ok") or mark_of(marks, host):
+                    reason = f"unavailable host {host}"
+                elif (host == u.get("build") or u.get("via") == "pueue") and (probe.get("pueue") or {}).get("tasks") is None:
+                    reason = f"unobservable queue on {host}"
+                else: continue
+                F.append((f"placement:open:{u['name']}", f"{u['name']} relies on an {reason}. Check its last report and outstanding jobs. "
+                          "If execution is uncertain, preserve its tree and verify its outcome before starting a successor."))
+                break
         age = now() - u.get("started", now())
         # parked (janus-fixes9 item 1): recorded, or its turn ended with a WAITING line; no verdict yet. A recorded park wins over
         # a verdict (item 11): a resumed-then-parked unit is parked, not finished.
+        b = busy_dead(u) or ((u.get("busy") or {}) if (u.get("busy") or {}).get("verify") else None)
         rec = (u.get("parked") or {}).get("jobs")
-        pk = rec or ([] if v else (waiting_line_jobs(cfg, u) if st in ENDED else []))
+        pk = rec or ([] if v else (waiting_line_jobs(cfg, u, hs) if st in ENDED else []))
+        if (u.get("busy") or {}).get("op") == "resume": pk = []; u.pop("_park", None)
         if pk:
             u["_park"] = pk; u["state"] = st = "parked"
             F += parked_findings(cfg, hs, u, pk)
@@ -92,11 +139,10 @@ def unit_findings(cfg, hs, units, ag):
             F.append((f"unit:{u['name']}:not-started", f"{u['name']} has written nothing to its report in {int(age // 60)} min since launch: its "
                       f"agent is likely stuck before its first turn (a startup prompt, a login, an error); look at its screen ({where}), "
                       "answer it, or stop and relaunch it"))
-        b = busy_dead(u)
-        if b: F.append((f"unit:{u['name']}:interrupted", f"{u['name']}: its {b['op']} (pid {b.get('pid')}) stopped before it finished, so the unit is marked {'starting' if b['op'] == 'launch' else 'closing'}: "
-                        + ("janus cancel / close it and launch again (its host copy and budget run are named in the record)" if b["op"] == "launch" else
-                           f"run janus close {u['name']} again to finish it (its verdict and git checks run again)" if u.get("removing") else
-                           f"janus close {u['name']} --abort reopens it (nothing was removed yet: resume, collect or land it), or janus close {u['name']} again (its verdict and git checks run again)")))
+        if b: F.append((f"unit:{u['name']}:interrupted", interrupted_operation(cfg, u, b)))
+        blocked_verdict = bool(v and v.startswith("VERDICT: BLOCKED"))
+        if (blocked_verdict or st == "blocked") and not u.get("relaunched"):
+            F += blocker_review(cfg, u)
         if st == "blocked":
             scr = [l.strip() for l in (herdr_text("agent", "read", u["name"], "--source", "visible", "--lines", "40") or "").splitlines() if l.strip(" ─│╭╮╰╯")]
             F.append((f"unit:{u['name']}:blocked", f"{u['name']} blocked on: {' / '.join(scr[-6:])[-300:] or 'its screen could not be read'}; "

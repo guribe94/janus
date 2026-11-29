@@ -11,7 +11,7 @@ import re, shlex
 from pathlib import Path
 from janus.actions.backlog import checklist_set
 from janus.actions.swarm import write_index
-from janus.backlog import unit_items
+from janus.backlog import ordinary_work, norm_item, unit_items
 from janus.beads import Beads
 from janus.branch import landing_branch, unapplied_patch
 from janus.context import Err, hrun, now, qp, say, sh, ts
@@ -196,7 +196,14 @@ def land_writeback(cfg, u, pub):
         for i in items:
             try:
                 with cfg.writer(): did.append((i, checklist_set(cfg, i, evidence=sha)))   # short: a read and a rename of the file
-            except (Err, OSError) as e: (norow if str(e).startswith("no row of ") else bad).append((i, str(e)))
+            except (Err, OSError) as e:
+                # A native bead can already be closed by the time its publication is verified.
+                try:
+                    rows = Beads(cfg).run("show", i); rows = rows if isinstance(rows, list) else [rows]
+                    ordinary = any(norm_item(x.get("id")) == i and ordinary_work(x) for x in rows)
+                except Err: ordinary = False
+                if ordinary: say(f"{i}: publication recorded on {u['name']} for this non-checklist bead")
+                else: (norow if str(e).startswith("no row of ") else bad).append((i, str(e)))
         if did: say(f"checklist: {', '.join(i for i, _ in did)}: " + ("evidence " + sha if any(d for _, d in did) else f"evidence {sha} already there") + "; status unchanged")
         for i, e in norow: say(f"note: checklist: {e}: no evidence written for {i} (a named skip, not a failure)")
         res = "done" if not bad else ("incomplete: " + "; ".join(f"{i}: {e}" for i, e in bad))[:300]

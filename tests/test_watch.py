@@ -34,16 +34,20 @@ class Restart(unittest.TestCase):
         cfg.f("pane").write_text("P2"); cfg.touch("last_wake"); os.utime(cfg.f("last_wake"), (time.time() - 7200,) * 2)
         self.started, self.closed = [], []
 
-    def run_passes(self, panes, n=1):
+    def run_passes(self, panes, n=1, key="unit:x:finished"):
         def herdr(*a):
             if a[:2] == ("pane", "list"): return {"panes": [{"pane_id": p} for p in panes]}
             if a[:2] == ("pane", "close"): self.closed.append(a[2]); return {}
             return {"agent": None} if a[:2] == ("agent", "get") else {}
-        stubs = {"run_check": lambda cfg, cycle=False, writer=True, pre=None: ([janus.finding("unit:x:finished", "t")], None, {}, []), "herdr": herdr,
+        stubs = {"run_check": lambda cfg, cycle=False, writer=True, pre=None: ([janus.finding(key, "t")], None, {}, []), "herdr": herdr,
                  "new_tab": lambda cfg, n, root: (self.started.append(n), ("P3", None))[1], "wait_shell": lambda *a: None, "sh": lambda *a, **k: (0, "", "")}
         stubs.update({k: (lambda *a, **kw: []) for k in ("heartbeat_beat", "board_alerts", "tend_parked", "tend_thrash", "tend_tidy", "orphan_jobs")})
         with mock.patch.multiple(sys.modules["janus.watch"], **stubs):
             for _ in range(n): janus.watch_pass(self.cfg, lambda m: None); os.utime(self.cfg.f("last_wake"), (time.time() - 7200,) * 2)
+
+    def test_capacity_wait_alone_does_not_restart_an_orchestrator(self):
+        self.run_passes([], key="backlog:held")
+        self.assertEqual(self.started, [])
 
     def test_a_pending_session_blocks_a_start_only_inside_the_claim_window(self):
         """Catches (re-check N1): a pending session older than the claim window (which no hook can claim any more) stopping the

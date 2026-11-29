@@ -1,10 +1,10 @@
 """A unit's life after launch: janus stop, collect, close, park, resume, board-close; saving its output, task log and
 transcript; the watcher's tend_parked (resume a parked unit when its jobs finished)."""
-import argparse, ast, contextlib, os, re, shlex, sys, time
+import argparse, ast, contextlib, datetime, os, re, shlex, sys, time, uuid
 from pathlib import Path
 from janus.actions.jobs import (agent_res, collect_job, job_of, job_state, patch_scope, patch_scope_desc, patch_scope_sh, recorded_jid, runs_dir, save_task_log,
     task_rc, task_status, unit_jobs)
-from janus.actions.launch import (agent_scope, api_remote, close_tab, confirm_started, cwd_taken, per_turn, put_script, remote_env, start_tmux, start_turn, tmux_submit, tmux_target, tool_argv,
+from janus.actions.launch import (PromptUnconfirmed, StartUnconfirmed, busy, input_box, sent_lines, agent_scope, api_remote, close_tab, confirm_started, cwd_taken, per_turn, put_script, remote_env, start_tmux, start_turn, tmux_submit, tmux_target, tool_argv,
     turn_command, turn_running)
 from janus.beads import Beads
 from janus.board import board, board_dir, board_path, board_script
@@ -14,7 +14,7 @@ from janus.context import (DIFF_X, Err, JANUS_MARK, LockLost, JANUS_SELF, SSH, X
     sh, ts)
 from janus.memory import agent_memory, agent_memory_path, memory_text
 from janus.ledger import keep_run_json, ledger_done, ledger_read, reserve_budget, route_ok, run_cost, settle_run
-from janus.project import project_id, tag, unit_tmux
+from janus.project import own_label, project_id, tag, tmux_name, unit_tmux
 from janus.rigor import level_of
 from janus.probe import host_liveness, probe, probe_all, pueue
 from janus.templates import FINGERPRINT, UNIT_PROCS
@@ -352,7 +352,7 @@ def cmd_collect(cfg, a):
     if not cfg.run.dry and not save_transcript(cfg, u): say(f"note: no transcript of {n} saved (none found on {u['host']})")   # out/<unit>/transcript.md
     queued = u.get("via") == "pueue" and u.get("task") is not None
     st = task_status(h, u["task"]) if queued and not cfg.run.dry else None
-    if not queued or st == {} or task_rc(st) is not None:   # an unreadable queue may still have a reader on the FIFO
+    if (not queued and u.get("via") != "starting") or st == {} or task_rc(st) is not None:   # an unreadable queue may still have a reader on the FIFO
         X(cfg, h, f"rm -f {qp(f'{root}/run/{n}.key')}")
     kv = fingerprint(cfg, u) if not cfg.run.dry else None   # the last remote read; the lock is taken only now, for the state below
     with cfg.command_writer():
@@ -428,6 +428,17 @@ def close_abort(cfg, bd, u):
     unit can be resumed, collected or landed (sweep-review-cc11-temporal-panel sat closing with a PENDING verdict and unlanded changes:
     resume and collect refused it, and a second close refused the same checks). Refused while that close runs, or once its cleanup began."""
     n = u["name"]
+    if u.get("via") == "starting":
+        with cfg.writer():
+            cur = next((x for x in bd.units() if x["id"] == u["id"]), None)
+            b = (busy_dead(cur) or {}) if cur else {}
+            if not cur or cur.get("via") != "starting" or b.get("op") != "launch" or b.get("phase") != "preparing":
+                raise Err(f"{n}: cannot release the launch claim: janus status shows its recovery details")
+            if not cfg.run.dry:
+                # No host operation or reservation can precede the persisted 'starting' phase.
+                bd.run("close", cur["id"], "--reason", "interrupted before host startup")
+        say(f"{n}: " + ("would release" if cfg.run.dry else "released") + " the unused launch claim; its files are preserved")
+        return
     if not u.get("closing"): raise Err(f"{n} is not being closed: nothing to abort")
     if u.get("busy") and not busy_dead(u): raise Err(f"{n}: its close is running (pid {u['busy'].get('pid')}): wait for it")
     if u.get("removing"): raise Err(f"{n}: its close began removing its copy and tab: run janus close {n} again to finish it")
@@ -611,6 +622,7 @@ def resume_unit(cfg, u, msg, budget=None):
         if not sid: raise Err(f"{name}: no session id recorded (launched by an older janus): relaunch it with janus launch --resume-of {name}")
         msgf = f"{h['root']}/run/{name}.msg"
         try: u["pid"] = start_turn(cfg, h, unit_tmux(u), turn_command(cfg, h, mc, u["rcwd"], remote_env(cfg, h, name, level_of(cfg, u)), sid, msgf), text, msgf)
+        except StartUnconfirmed: raise
         except Err as e: raise Err(f"{name}: {e}")
         u["turns"] = True
         if not cfg.run.dry: agent_res(cfg, u["host"], h, name, u["pid"])   # the new turn's process holds the agent's reservation
@@ -619,14 +631,17 @@ def resume_unit(cfg, u, msg, budget=None):
         if not cfg.run.dry and herdr("agent", "prompt", name, text) is None: raise Err(f"{name}: herdr did not take the prompt (its agent waits at a dialog or prompt, or is gone): janus check names what it is blocked on")
         return f"{name}: " + ("prompted in its herdr pane" if not cfg.run.dry else "would prompt in its herdr pane")
     if via == "tmux":
-        tm = shlex.quote(unit_tmux(u)); pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '
-        if not cfg.run.dry and hrun(h, pre + f"tmux has-session -t {tm}")[0]:   # its session ended: start the client again on its own session, or say it cannot
+        tm = tmux_target(unit_tmux(u), False); pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '
+        check = hrun(h, pre + f"tmux has-session -t {tm}")[0] if not cfg.run.dry else 0
+        if check in (124, 255): raise Err(f"{name}: its tmux session could not be checked on {u['host']}")
+        if check:   # its session ended: start the client again on its own session, or say it cannot
             sid = session_of(cfg, u) if mc.get("kind") == "claude" else None
             if not sid: raise Err(f"{name}: its tmux session ended and its {mc.get('kind')} session id cannot be read here: resume it by hand in {u.get('rcwd')}")
             env_ = " ".join(f"{k}={shlex.quote(v)}" for k, v in remote_env(cfg, h, name, level_of(cfg, u)).items())   # JANUS_REPORT too: the Stop hook reads it
             # started without the prompt (its last argument): tmux refuses a command line that carries the project memory
             inner = f"cd {qp(u['rcwd'])} && exec env {env_} {agent_scope(cfg, h, mc)}{shlex.join(tool_argv(mc, text, sid)[:-1])}"
             try: u["pid"] = start_tmux(cfg, h, unit_tmux(u), inner); tmux_submit(cfg, h, unit_tmux(u), text)
+            except (PromptUnconfirmed, StartUnconfirmed): raise
             except Err as e: raise Err(f"{name}: {e}")
             return f"{name}: its session ended; started {mc['kind']} again on session {sid[:8]} in tmux {unit_tmux(u)} on {u['host']}"
         tmux_submit(cfg, h, unit_tmux(u), text)
@@ -665,6 +680,8 @@ def resume_unit(cfg, u, msg, budget=None):
         rc, o, e = X(cfg, h, f"{pueue(h)} add -g agents -l {tag(cfg, name)} -w {shlex.quote(u['rcwd'])} --print-task-id -- {pq(cmd)}", env=env)
     else:
         rc, o, e = api_remote(cfg, h, name, mc, u.get("rbrief") or f"{h['root']}/briefs/{name}.md", u["rcwd"], budget, text, env, session=sid, run=run)
+    if not cfg.run.dry and (rc in (124, 255) or (not rc and not o.strip().isdigit())):
+        raise StartUnconfirmed(f"{name}: resumed API submission outcome unknown; inspect its agents queue before retrying")
     if rc:
         if not cfg.run.dry: ledger_done(cfg, pv, run, name, 0, "resume-failed")
         raise Err(f"{name}: resume failed: {(e or o).strip()[:120]}")
@@ -708,7 +725,7 @@ def cmd_park(cfg, a):
     park_tab(cfg, u); u["parked"] = {"jobs": jobs, "since": int(now()), "by": "janus park"}; bd.save(u)
     bd.comment(u["id"], f"{ts()} parked on {', '.join(jobs)}"); say(f"parked {n}")
 
-def resume_outside_lock(cfg, bd, u, make_msg, budget=None):
+def resume_outside_lock(cfg, bd, u, make_msg, budget=None, verify_jobs=None):
     """resume_unit with its host I/O outside the writer lock (the message's job logs, ssh, tmux, queueing, confirm_started take as long as
     the host does). The unit is recorded busy first, under the lock, and saved: whoever meets that mark (another resume, the watcher, close,
     stop, check) sees an operation in flight, so a second resume of the same session cannot start. The lock is let go for the body and
@@ -717,14 +734,29 @@ def resume_outside_lock(cfg, bd, u, make_msg, budget=None):
     if cfg.run.dry: return resume_unit(cfg, u, make_msg(), budget=budget)
     if u.get("busy"): raise Err(f"{u['name']}: a {u['busy'].get('op')} of it " + ("is running" if not busy_dead(u) else "was interrupted") + f" (pid {u['busy'].get('pid')}): no second resume beside it; "
                                 + (f"undo an interrupted close with janus close {u['name']} --abort" if busy_dead(u) and u.get("closing") else "janus check names it"))
-    u["busy"] = busy_mark("resume"); bd.save(u)
+    u["busy"] = {**busy_mark("resume"), "previous_verdict": verdict(cfg, u)}
+    if verify_jobs and u.get("via") == "tmux" and not (u.get("turns") or per_turn(cfg.models.get(u.get("model"), {}))):
+        u["busy"].update(ticket=f"Resume {uuid.uuid4().hex[:16]}", jobs=list(verify_jobs))
+    bd.save(u)
     try:
-        with cfg.unlocked(): line = resume_unit(cfg, u, make_msg(), budget=budget)
+        with cfg.unlocked():
+            msg = make_msg()
+            if u["busy"].get("ticket"): msg = u["busy"]["ticket"] + "\n" + msg
+            line = resume_unit(cfg, u, msg, budget=budget)
     except LockLost: raise
-    except BaseException:
+    except (PromptUnconfirmed, StartUnconfirmed):
+        u["busy"]["unconfirmed"] = True
+        bd.save(u)
+        raise
+    except Err:
         u.pop("busy", None)
         with contextlib.suppress(Err): bd.save(u)
         raise
+    if u["busy"].get("ticket"):
+        u["busy"]["verify"] = True
+        bd.save(u)
+        return f"{line}; awaiting confirmation on the next pass"
+    u["resumed_at"] = u["busy"]["at"]
     u.pop("busy", None)
     return line
 
@@ -750,7 +782,7 @@ def cmd_resume(cfg, a):
     refusal."""
     with cfg.unlocked(): hs = probe_all(cfg)   # the hosts' answers: never under the writer lock; the unit is read after it, so its record is current
     bd, u = get_unit(cfg, a.unit)
-    jobs = (u.get("parked") or {}).get("jobs") or waiting_line_jobs(cfg, u)
+    jobs = (u.get("parked") or {}).get("jobs") or waiting_line_jobs(cfg, u, hs)
     if a.message: msg = lambda: a.message
     elif jobs: msg = lambda: resume_message(cfg, hs, u, jobs)
     else: raise Err(f"{u['name']} is not parked: give --message")
@@ -907,12 +939,103 @@ def unonce(cfg, key, cause):
     rec = cfg.jget("once.json")
     if rec.pop(f"{key}|{cause}", None) is not None: cfg.jput("once.json", rec)
 
+def reconcile_launch(cfg, hs, u, bd, log):
+    mark = busy_dead(u) or {}
+    if mark.get("op") != "launch" or mark.get("phase") != "submitting" or cfg.run.dry: return
+    route = mark.get("route"); n = u["name"]; p = hs.get(u["host"], {})
+    if not p.get("ok"): return
+    recovered = {}
+    if route == "pueue":
+        tasks = (p.get("pueue") or {}).get("tasks") or {}
+        matches = [tid for tid, task in tasks.items() if own_label(cfg, task) == n and task.get("group") == "agents"]
+        if not u.get("run") or len(matches) != 1 or not str(matches[0]).isdigit(): return
+        recovered["task"] = int(matches[0])
+    elif route == "tmux":
+        tm = tmux_name(cfg, n)
+        if u.get("tmux") != tm or tm not in p.get("tmux", []): return
+        if tm not in p.get("tmux_busy", []) and not u.get("turns"): return
+    elif route == "herdr":
+        with cfg.unlocked(): agents = herdr_agents(cfg)
+        agent = agents.get(n) or {}
+        if not u.get("pane") or agent.get("pane_id") != u["pane"] or agent.get("agent_status") not in ("working", "idle", "blocked"): return
+    else: return
+    cur = next((x for x in bd.units() if x["id"] == u["id"]), None)
+    if not cur or cur.get("busy") != mark or cur.get("via") != "starting" or cur.get("host") != u["host"]: return
+    cur.update(via=route, **recovered); cur.pop("busy")
+    bd.save(cur); log(f"{n}: recovered its {route} launch on {u['host']}")
+
+
+def reconcile_resumed_work(cfg, hs, u, bd, log):
+    """A later pass confirms its prompt in history, a newer final report, or a new job owned by this unit."""
+    mark = u.get("busy") or {}
+    if mark.get("op") != "resume" or not (mark.get("verify") or busy_dead(u)): return
+    if u.get("via") != "tmux" or cfg.run.dry: return
+    if u.get("tmux") != tmux_name(cfg, u["name"]) and not mark.get("ticket"): return
+    old = mark.get("jobs") or (u.get("parked") or {}).get("jobs", [])
+    if any(job_state(hs, j)[0] not in ("gone", "done") for j in old): return
+    if unit_state(u, hs, {}) not in ("working", "idle"): return
+    p = report_path(cfg, u)
+    try: recent = p.stat().st_mtime > mark.get("at", 0)
+    except OSError: recent = False
+    current = set(waiting_line_jobs(cfg, u, hs)) - set(old) if recent else set()
+    final = verdict(cfg, u) if recent else None
+    proof = final and final != mark.get("previous_verdict")
+    for hn, probe_ in hs.items():
+        for tid, task in ((probe_.get("pueue") or {}).get("tasks") or {}).items():
+            if not probe_.get("ok") or own_label(cfg, task) != f"unit:{u['name']}": continue
+            job = f"{hn}:{tid}"
+            if job in old or job in u.get("handled_jobs", []): continue
+            status = task.get("status"); detail = next(iter(status.values()), {}) if isinstance(status, dict) else {}
+            at = task.get("created_at") or task.get("enqueued_at") or (detail.get("enqueued_at") if isinstance(detail, dict) else None)
+            try: submitted = datetime.datetime.fromisoformat(at or "").timestamp()
+            except (ValueError, TypeError): submitted = 0
+            if job in current or submitted > mark.get("at", 0): proof = f"new job {job}"
+    ticket = mark.get("ticket"); retry_enter = False
+    if not proof and ticket:
+        h = cfg.hosts[u["host"]]
+        target = tmux_target(unit_tmux(u)); pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '
+        with cfg.unlocked(): rc, screen, _ = hrun(h, pre + f"tmux capture-pane -p -S -500 -t {target}")
+        if rc: return
+        box = input_box(screen)
+        first = JANUS_MARK + ticket
+        in_history = sent_lines(screen, "❯ " + first)
+        # A queued prompt is still waiting for an earlier turn. A running turn or an answer
+        # following this exact prompt is evidence the agent moved on to the submitted work.
+        tail = screen.rpartition("❯ " + first)[2]
+        proof = in_history and box == "" and (busy(screen) or any(l.lstrip().startswith("●") for l in tail.splitlines()))
+        retry_enter = not in_history and box and box.startswith(first) and not mark.get("retried_enter")
+    if not (proof or retry_enter): return
+    cur = next((x for x in bd.units() if x["id"] == u["id"]), None)
+    if not cur or cur.get("busy") != mark or unit_tmux(cur) != unit_tmux(u) or cur.get("host") != u["host"]: return
+    if retry_enter:
+        cur["busy"] = {**mark, "retried_enter": True}; bd.save(cur)
+        with cfg.unlocked(): hrun(h, pre + f"tmux send-keys -t {target} Enter")
+        log(f"{u['name']}: submitted its matching draft; verification pending")
+        return
+    cur["resumed_at"] = mark["at"]
+    cur["handled_jobs"] = list(dict.fromkeys([*cur.get("handled_jobs", []), *old]))
+    cur.pop("busy", None); cur.pop("parked", None); cur.pop("resume_error", None)
+    bd.save(cur); log(f"{u['name']}: confirmed its resume for {', '.join(old)}")
+
+
 def tend_parked(cfg, hs, units, log, fetched=None):
     """The watcher's part: record parked units, and resume those whose jobs all finished (done or gone; an unknown host is
     never a reason)."""
     bd = Beads(cfg)
     for u in units:
         try:
+            if u.get("busy"):
+                cur = next((x for x in bd.units() if x["id"] == u["id"]), None)
+                if not cur or cur.get("busy") != u["busy"]: continue
+                if not busy_dead(cur) and not cur["busy"].get("verify"):
+                    log(f"{u['name']}: busy since this pass read it: left to the next pass")
+                    continue
+                if cur["busy"].get("op") == "resume":
+                    cur["state"] = unit_state(cur, hs, {}) if cur.get("via") != "herdr" else u.get("state", "unknown")
+                    refresh_remote(cfg, cur, bd, log, fetched)
+                    reconcile_resumed_work(cfg, hs, cur, bd, log)
+                else: reconcile_launch(cfg, hs, cur, bd, log)
+                continue
             refresh_remote(cfg, u, bd, log, fetched)
             jobs = u.get("_park")
             if jobs:
@@ -930,8 +1053,13 @@ def tend_parked(cfg, hs, units, log, fetched=None):
                         if cur is None or cur.get("busy") or set(jobs) <= set(cur.get("handled_jobs", [])) or (cur.get("parked") or {}).get("jobs") != jobs:
                             log(f"{u['name']}: changed or busy since this pass read it: left to the next pass"); continue
                     if cfg.run.dry or once(cfg, key, cause):
-                        try: log(resume_outside_lock(cfg, bd, u, lambda: resume_message(cfg, hs, u, jobs)))
+                        try:
+                            log(resume_outside_lock(cfg, bd, u, lambda: resume_message(cfg, hs, u, jobs), verify_jobs=jobs))
+                            if u.get("busy"): continue
                         except LockLost: raise   # the resume ran, its record is not written: the pass stops here, never on without the lock
+                        except (PromptUnconfirmed, StartUnconfirmed) as e:
+                            log(f"{u['name']}: {e}")
+                            continue
                         except Err as e:   # nothing started: recorded on the unit, check reports it; the next pass tries again
                             if not cfg.run.dry: unonce(cfg, key, cause)
                             if not cfg.run.dry:   # bounded: after RESUME_TRIES failures the watcher leaves it (parked:<unit>:resume says so)
@@ -962,6 +1090,7 @@ def tend_nudge(cfg, bd, u, log):
     h = cfg.hosts[u["host"]]; report = str(report_path(cfg, u)) if h.get("local") else f"{h['root']}/out/{u['name']}/REPORT.md"
     try: log(resume_outside_lock(cfg, bd, u, lambda: unfinished_text(report, board_path(cfg, h), u["name"]).removeprefix(JANUS_MARK)))
     except LockLost: raise
+    except (PromptUnconfirmed, StartUnconfirmed): raise
     except Err:
         if not cfg.run.dry: unonce(cfg, key, cause)
         raise

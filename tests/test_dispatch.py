@@ -15,6 +15,10 @@ class World:
     """What the fake bd answers: backlog issues, the ids bd ready lists, open and closed units; every write it was asked for."""
     def __init__(self):
         self.backlog, self.ready, self.units, self.closed, self.writes, self.fail, self.fail_backlog = [], None, [], [], [], False, False
+        self.ordinary = []
+    def bead(self, item, labels=(), **fields):
+        i = {"id": item, "title": "repair " + item, "labels": list(labels), "status": "open", "priority": 2, **fields}
+        self.ordinary.append(i); return i
     def issue(self, item, labels=(), status="open", **k):
         i = {"id": f"b-{item}", "title": f"backlog: {item} t", "labels": ["backlog", "backlog-ready", *labels], "status": status,
              "external_ref": f"backlog:{item}", "priority": 2, **k}
@@ -25,13 +29,20 @@ class World:
             def __init__(s, cfg): pass
             def run(s, *a):
                 if w.fail or w.fail_backlog and (a[0] == "ready" or "backlog" in a): raise janus.Err(f"bd {a[0]}: database unreachable")
-                if a[0] == "list": return [dict(i) for i in (w.backlog if "backlog" in a else [*w.units, *w.closed])]
-                if a[0] == "ready": return [dict(i) for i in w.backlog if w.ready is None or i["id"] in w.ready]
+                if a[0] == "list":
+                    rows = w.backlog if "backlog" in a else [*w.units, *w.closed] if "unit" in a else [*w.backlog, *w.ordinary, *w.units]
+                    return [dict(i) for i in rows]
+                if a[0] == "ready": return [dict(i) for i in (w.backlog if "backlog" in a else [*w.backlog, *w.ordinary]) if (w.ready is None or i["id"] in w.ready) and i.get("status") != "closed"]
+                if a[0] == "show": return [dict(i) for i in [*w.backlog, *w.ordinary] if i["id"] == a[1]]
                 if a[0] == "update" and getattr(w, "fail_update", False): raise janus.Err(f"bd update {a[1]}: database unreachable")
                 w.writes.append(a)
-                for i in w.backlog if a[0] == "close" else []:
+                for i in [*w.backlog, *w.ordinary] if a[0] == "close" else []:
                     if i["id"] == a[1]: i["status"] = "closed"
-                for i in w.backlog if a[0] == "update" and "--set-labels" in a else []:   # as bd does: the labels are replaced
+                if a[0] == "close":
+                    for unit in list(w.units):
+                        if unit["id"] == a[1]:
+                            w.closed.append({**unit, "notes": json.dumps(unit), "status": "closed"}); w.units.remove(unit)
+                for i in [*w.backlog, *w.ordinary] if a[0] == "update" and "--set-labels" in a else []:   # as bd does: the labels are replaced
                     if i["id"] == a[1]: i["labels"] = [l for l in a[a.index("--set-labels") + 1].split(",") if l]
                 if a[0] == "create": return {"id": f"u-{len(w.writes)}"}
                 return {}
@@ -70,6 +81,60 @@ class Selection(unittest.TestCase):
         self.hs = {"here": host_probe(name="here")}
     def brief(self, name, item, extra=""): (self.d / f".janus/briefs/{name}.md").write_text(f"# {name}\nITEM: {item}\n{extra}")
 
+    def test_fill_and_launch_explain_long_names_and_continue_with_valid_work(self):
+        from argparse import Namespace
+        names = ["cc19-rel-mi04-uncertified-abandon", "cc20-rel-matrix-header-separators"]
+        for i, name in enumerate(names):
+            item = f"BAD{i}"
+            self.w.issue(item)
+            self.brief(name, item)
+        self.w.issue("GOOD")
+        self.brief("valid", "GOOD")
+        plan, stops = janus.fill_plan(self.cfg, self.hs, [])
+        self.assertEqual([row[0] for row in plan], ["valid"])
+        findings = dict(janus.backlog_findings(self.cfg, self.hs, []))
+        for name in names:
+            with self.subTest(name=name), self.assertRaises(janus.Err) as caught:
+                janus.cmd_launch(self.cfg, Namespace(unit=name, brief=None))
+            message = str(caught.exception)
+            for detail in (name + ".md", str(len(name)), "32"):
+                self.assertIn(detail, message)
+            self.assertIn(message, " ".join(stops))
+            self.assertIn(message, findings["dispatch:" + name])
+        self.assertEqual(self.w.writes, [])
+
+    def test_ready_bead_without_checklist_uses_real_id_and_rechecks_eligibility(self):
+        self.cfg.c.pop("backlog"); self.w.bead("task-a"); self.w.bead("task-b")
+        self.w.bead("task-c", ["actor:agent", "actor:owner"]); self.w.bead("task-d", ["instruction"])
+        self.w.bead("task-e", ["janus-log"]); self.w.bead("task-f", ["intent"])
+        self.brief("task-run", "TASK-A")
+        self.brief("spent", "task-b"); (self.d / ".janus/out/spent").mkdir()
+        (self.d / ".janus/out/spent/report").write_text("earlier run")
+        f = dict(janus.backlog_findings(self.cfg, self.hs, []))
+        self.assertIn("task-run", f.get("idle-with-backlog", "")); self.assertEqual(self.cfg.run.briefless, ["task-b"])
+        plan, _ = janus.fill_plan(self.cfg, self.hs, [], launch=True)
+        self.assertEqual([(p[0], p[1]) for p in plan], [("task-run", "task-a")])
+        self.assertIsNone(janus.item_eligible(self.cfg, "task-a", []))
+        self.w.ready = {"task-b"}
+        self.assertIn("dependency", janus.item_eligible(self.cfg, "task-a", []))
+        self.w.ready = None; self.w.ordinary[0]["labels"] = ["actor:owner"]
+        self.assertIsNotNone(janus.item_eligible(self.cfg, "task-a", []))
+
+    def test_costly_first_brief_does_not_starve_affordable_work(self):
+        self.w.issue("X1", priority=0); self.w.issue("X2")
+        self.brief("big", "X1", "BUDGET: $100\n"); self.brief("small", "X2", "BUDGET: $1\n")
+        plan, stops = janus.fill_plan(self.cfg, self.hs, [])
+        self.assertEqual([p[0] for p in plan], ["small"], stops)
+
+    def test_unreadable_work_and_unaffordable_or_invalid_briefs_name_the_decision(self):
+        self.w.fail_backlog = True
+        self.assertIn("dispatch:beads", dict(janus.backlog_findings(self.cfg, self.hs, [])))
+        self.w.fail_backlog = False; self.w.issue("X1"); self.w.issue("X2")
+        self.brief("expensive", "X1", "BUDGET: $100"); self.brief("invalid", "X2", "MODEL: unknown")
+        f = dict(janus.backlog_findings(self.cfg, self.hs, []))
+        self.assertIn("budget", f["dispatch:expensive"]); self.assertIn("unknown", f["dispatch:invalid"])
+        self.assertNotIn("idle-with-backlog", f)
+
     def test_an_item_whose_units_are_all_done_is_named_for_closing(self):
         """Catches (owner 2026-11-18): items whose every unit had landed DONE stayed in the backlog as 'ready' for days; nothing told
         the orchestrator to close them, and check asked for a brief instead."""
@@ -81,6 +146,17 @@ class Selection(unittest.TestCase):
         self.assertNotIn("X1", F["idle-with-backlog:nobrief"]); self.assertIn("X2", F["idle-with-backlog:nobrief"])
         self.brief("x1-b", "X1")   # a brief waits for what is left: fill launches it, nothing to close yet
         self.assertNotIn("backlog:done:X1", dict(janus.backlog_findings(self.cfg, self.hs, [])))
+
+    def test_earlier_done_and_later_blocked_report_require_review_of_the_whole_item(self):
+        self.w.issue("X1")
+        for started, (name, verdict) in enumerate((("first", "DONE"), ("later", "BLOCKED")), 100):
+            report = self.cfg.p("out", "out") / name / "REPORT.md"; report.parent.mkdir()
+            report.write_text(f"VERDICT: {verdict}\n")
+            self.w.closed.append({"id": "u-" + name, "title": "unit:" + name, "status": "closed",
+                                  "notes": json.dumps({"item": "X1", "started": started})})
+        decision = dict(janus.backlog_findings(self.cfg, self.hs, []))["backlog:done:X1"]
+        for phrase in ("reported DONE", "BLOCKED", "later", "whole item", "published"): self.assertIn(phrase, decision)
+        self.assertNotIn("landed DONE", decision)
 
     def test_missing_brief_is_named_not_silently_omitted(self):
         """Catches: a ready agent item without a usable brief vanishing from fill and check (nobody is told to write its brief)."""
@@ -124,6 +200,65 @@ class Selection(unittest.TestCase):
         self.assertEqual(plan, []); self.assertIn("x1-a", " ".join(stops))
         F = dict(janus.backlog_findings(self.cfg, hs, []))
         self.assertNotIn("idle-with-backlog", F); self.assertIn("X2", F["idle-with-backlog:nobrief"]); self.assertIn("x1-a", F["backlog:held"])
+        self.assertNotIn("placement:x1-a", F)
+        self.brief("x1-a", "X1", "TEST-HOST: offline\n")
+        f = dict(janus.backlog_findings(self.cfg, hs, []))
+        self.assertIn("offline", f["placement:x1-a"])
+
+    def test_future_capacity_already_allocated_in_plan_does_not_wake_for_the_next_unit(self):
+        self.w.issue("X1"); self.w.issue("X2")
+        self.brief("first", "X1"); self.brief("later", "X2")
+        self.cfg.hosts["here"]["cores"] = 1
+        f = dict(janus.backlog_findings(self.cfg, self.hs, []))
+        self.assertIn("first", f["idle-with-backlog"])
+        self.assertNotIn("placement:later", f)
+        self.assertIn("later", f["backlog:held"])
+        self.assertFalse(janus.finding("backlog:held", f["backlog:held"]).recur)
+
+    def test_fill_cannot_launch_with_a_superseded_model_or_budget(self):
+        self.w.issue("X1"); self.brief("changed", "X1", "BUDGET: $2")
+        path = self.d / ".janus/briefs/changed.md"
+        def change(*args):
+            path.write_text("ITEM: X1\nMODEL: unavailable\nBUDGET: $1\n")
+        with mock.patch.multiple(janus, probe_all=lambda cfg: self.hs, herdr_agents=lambda cfg: {}, unit_preflight=change), \
+             mock.patch.object(janus, "cmd_launch") as launch:
+            rc, msg = out(janus.cmd_fill, self.cfg, type("A", (), {"max": None})())
+        launch.assert_not_called()
+        self.assertEqual(rc, 1)
+        self.assertIn("brief changed", msg)
+
+    def test_brief_removed_during_planning_does_not_stop_other_ready_work(self):
+        self.w.issue("X1"); self.w.issue("X2")
+        self.brief("lost", "X1"); self.brief("next", "X2")
+        cands = janus.fill_candidates(self.cfg, [])
+        (self.d / ".janus/briefs/lost.md").unlink()
+        refusals = []
+        plan, stops = janus.fill_plan(self.cfg, self.hs, [], cands=cands, refusals=refusals)
+        self.assertEqual([p[0] for p in plan], ["next"], stops); self.assertEqual(refusals[0][:2], ("lost", "X1"))
+
+    def test_watcher_fill_allows_an_independent_writer_during_selection(self):
+        self.w.issue("X1"); self.brief("work", "X1")
+        self.cfg.models["m"]["kind"] = "claude"
+        draft = self.d / ".janus/briefs/drafts/X1.md"; draft.parent.mkdir()
+        original = janus.fill_plan; selected = []
+        def selection(*args, **kwargs):
+            plan, stops = original(*args, **kwargs); selected.extend(row[0] for row in plan)
+            child = "import fcntl,sys; from pathlib import Path; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); Path(sys.argv[2]).write_text('HOLD: owner made a decision during fill\\n')"
+            subprocess.run([sys.executable, "-c", child, str(self.cfg.f("write.lock")), str(draft)], check=True, capture_output=True)
+            return plan, stops
+        with mock.patch.object(janus, "probe_all", return_value=self.hs), mock.patch.object(janus, "herdr_agents", return_value={}), \
+             mock.patch.object(janus, "fill_plan", side_effect=selection), mock.patch.object(janus, "X", side_effect=AssertionError("dispatched a held item")), self.cfg.writer():
+            with self.assertRaisesRegex(janus.Err, "no longer eligible"): janus.watch_fill(self.cfg, lambda text: None, {})
+        self.assertEqual(selected, ["work"]); self.assertTrue(draft.exists()); self.assertEqual(self.w.writes, [])
+        self.assertFalse((self.cfg.p("out","out") / "work").exists())
+
+    def test_lost_writer_lock_aborts_planning_or_launch(self):
+        self.w.issue("X1"); self.brief("work", "X1")
+        with mock.patch.object(janus, "choose", side_effect=janus.LockLost("writer lock lost")):
+            with self.assertRaises(janus.LockLost): janus.fill_plan(self.cfg, self.hs, [])
+        with mock.patch.object(janus, "probe_all", return_value=self.hs), mock.patch.object(janus, "herdr_agents", return_value={}), \
+             mock.patch.object(janus, "cmd_launch", side_effect=janus.LockLost("writer lock lost")):
+            with self.assertRaises(janus.LockLost): out(janus.cmd_fill, self.cfg, type("A", (), {"max": None})())
 
     def test_a_check_reads_the_backlog_and_ready_lists_once(self):
         """Catches (2026-11-19): janus status made 7 bd calls, the backlog list and bd ready twice each; bd answers one call at a
@@ -180,9 +315,10 @@ class BriefFirst(unittest.TestCase):
 
     def test_a_refused_brief_leaves_no_out_dir_and_fill_retries_it(self):
         """Catches: launch making out/<unit> before brief_plan refused the brief, after which fill treated the unit as spent forever."""
-        (self.d / ".janus/briefs/bad.md").write_text("ITEM: X1\nRead /no/such/path-xyz/f.md first.\n")
-        with self.assertRaises(janus.Err) as e: janus.cmd_launch(self.cfg, self.a("bad"))
-        self.assertIn("/no/such/path-xyz", str(e.exception))
+        with tempfile.NamedTemporaryFile() as external, mock.patch.object(janus, "hrun", return_value=(0, external.name, "")):
+            (self.d / ".janus/briefs/bad.md").write_text(f"ITEM: X1\nRead {external.name} first.\n")
+            with self.assertRaises(janus.Err) as e: janus.cmd_launch(self.cfg, self.a("bad"))
+            self.assertIn(external.name, str(e.exception))
         self.assertFalse((self.d / ".janus/out/bad").exists(), "a refused launch left its out dir")
         self.assertFalse(self.w.writes, "a refused launch recorded something")
         (self.d / ".janus/briefs/bad.md").write_text("ITEM: X1\nAll fixed.\n"); self.w.issue("X1")
@@ -200,11 +336,14 @@ class BriefFirst(unittest.TestCase):
         """Catches: fill planning a remote unit whose brief the host cannot satisfy (refused only at launch, after artifacts), and
         one bad brief holding back the rest."""
         self.w.issue("X1"); self.w.issue("X2")
-        (self.d / ".janus/briefs/x1-a.md").write_text("ITEM: X1\nTEST-HOST: far\nRead /no/such/path-xyz/f.md.\n")
+        external = self.enterContext(tempfile.NamedTemporaryFile())
+        self.enterContext(mock.patch.object(janus, "hrun", return_value=(0, external.name, "")))
+        (self.d / ".janus/briefs/x1-a.md").write_text(f"ITEM: X1\nTEST-HOST: far\nRead {external.name}.\n")
         (self.d / ".janus/briefs/x2-a.md").write_text("ITEM: X2\nTEST-HOST: far\nok\n")
+        (self.d / ".janus/worktrees/x2-a").mkdir(parents=True)  # the valid remote launch has an explicit tree
         self.cfg.route.update(normal=["oc"])
         plan, stops = janus.fill_plan(self.cfg, self.hs, [])
-        self.assertEqual([x[0] for x in plan], ["x2-a"]); self.assertIn("x1-a", " ".join(stops)); self.assertIn("/no/such/path-xyz", " ".join(stops))
+        self.assertEqual([x[0] for x in plan], ["x2-a"]); self.assertIn("x1-a", " ".join(stops)); self.assertIn(external.name, " ".join(stops))
         self.assertFalse((self.d / ".janus/out/x1-a").exists())
 
 
@@ -258,7 +397,7 @@ class Wakes(unittest.TestCase):
     """Dispatch findings wake an idle orchestrator again after the cooldown; other findings wake once per change."""
     def setUp(self):
         self.d, self.cfg = project(); self.sent = []
-        p = mock.patch.object(sys.modules["janus.watch"], "herdr", lambda *a: self.sent.append(a[-1])); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.object(sys.modules["janus.watch"], "herdr", lambda *a: self.sent.append(a[-1]) or {}); p.start(); self.addCleanup(p.stop)
     def age(self, s): os.utime(self.cfg.f("last_wake"), (time.time() - s,) * 2)
     def test_dispatch_findings_recur_and_others_stay_edge_triggered(self):
         F = [janus.finding("idle-with-backlog", "1 ready unit fits"), janus.finding("unit:x:finished", "t")]
@@ -332,6 +471,53 @@ class Landing(LandingBase):
         text = (self.d / "S.md").read_text()
         self.assertIn(f"| X1 | one | READY | {tip[:12]} |", text)   # status stays: a landing is not acceptance
         self.assertEqual(text.replace(f" {tip[:12]} ", " - "), CHECK)   # every other byte as it was
+
+    def test_commit_only_acceptance_requires_published_ancestry_and_no_unit_link(self):
+        issue = self.w.issue("X2"); self.cfg.c["fill"] = {"repo": "repo"}
+        args = type("A", (), {"action": "set", "args": ["X2", "status=DONE"], "unit": None, "commit": git(self.wt, "rev-parse", "HEAD")})()
+        with self.assertRaisesRegex(janus.Err, "not on"): out(janus.cmd_backlog, self.cfg, args)
+        self.assertEqual((self.d / "S.md").read_text(), CHECK); self.assertEqual(issue["status"], "open")
+        args.commit = git(self.origin, "rev-parse", "wk/u")
+        original_sh = janus.sh; fetched = []
+        def other_fetch(cmd, **kwargs):
+            if cmd[3:5] == ["merge-base", "--is-ancestor"]:
+                git(self.r, "fetch", "-q", "origin", "refs/heads/wk/u")
+                fetched.append(git(self.r, "rev-parse", "FETCH_HEAD"))
+            return original_sh(cmd, **kwargs)
+        with mock.patch.object(janus, "sh", other_fetch), self.assertRaisesRegex(janus.Err, "not on"):
+            out(janus.cmd_backlog, self.cfg, args)
+        self.assertEqual(fetched, [args.commit]); self.assertEqual(issue["status"], "open")
+        args.commit = git(self.r, "rev-parse", "origin/main")
+        git(self.r, "remote", "set-url", "origin", str(self.d / "missing.git"))
+        with self.assertRaisesRegex(janus.Err, "cannot be verified"): out(janus.cmd_backlog, self.cfg, args)
+        self.assertEqual((self.d / "S.md").read_text(), CHECK); self.assertEqual(issue["status"], "open")
+        git(self.r, "remote", "set-url", "origin", str(self.origin))
+        git(self.r, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        args.commit = git(self.origin, "commit-tree", "main^{tree}", "-p", "main", "-m", "external landing")
+        git(self.origin, "update-ref", "refs/heads/main", args.commit)
+        self.cfg.run.dry = True; _, dry = out(janus.cmd_backlog, self.cfg, args)
+        self.assertEqual(git(self.r, "rev-parse", "FETCH_HEAD"), fetched[0])
+        self.assertIn(args.commit[:12], dry); self.assertEqual(issue["status"], "open"); self.cfg.run.dry = False
+        out(janus.cmd_backlog, self.cfg, args); out(janus.cmd_backlog, self.cfg, args)
+        self.assertIn("| X2 | two | DONE | " + args.commit[:12], (self.d / "S.md").read_text())
+        self.assertEqual(issue["status"], "closed")
+        self.assertEqual(len([w for w in self.w.writes if w[0] == "close"]), 1)
+
+    def test_ordinary_bead_lands_without_checklist_and_keeps_its_acceptance_open(self):
+        self.cfg.c.pop("backlog"); bead = self.w.bead("task-a"); self.u["item"] = "task-a"
+        rc, txt = self.land()
+        self.assertEqual(rc, 0, txt); self.assertEqual(self.u["published"]["writeback"], "done")
+        self.assertEqual(bead["status"], "open"); self.assertIn("task-a", txt)
+        report = janus.report_path(self.cfg, self.u); report.parent.mkdir(exist_ok=True)
+        report.write_text("VERDICT: DONE\n")
+        with mock.patch.object(janus, "uncollected", return_value=None), mock.patch.object(janus, "X", return_value=(0, "", "")):
+            self.close(dry=False)
+        self.cfg.run.all_units = None  # a subsequent check sees the newly closed unit
+        f = dict(janus.backlog_findings(self.cfg, {}, []))
+        self.assertIn("janus bead close task-a", f["backlog:done:task-a"])
+        out(janus.cmd_bead, self.cfg, type("A", (), {"ids": ["task-a"], "reason": "accepted verified publication"})())
+        self.assertEqual(bead["status"], "closed")
+        self.assertEqual(janus.backlog_findings(self.cfg, {}, []), [])
 
     def test_a_failed_writeback_is_retried_without_landing_again(self):
         real = janus.checklist_set; calls = []
@@ -447,14 +633,14 @@ class FollowUp(LandingBase):
         with mock.patch.multiple(sys.modules["janus.watch"], **stubs): janus.watch_pass(cfg, lambda m: None)
         self.assertIn("fill", cfg.jget("watch_steps.json"))
 
-    def auto(self, item="X1"):
+    def auto(self, item="X1", on_probe=lambda: None):
         b = self.d / ".janus/briefs/x1-a.md"; b.write_text(f"ITEM: {item}\n")
         k = self.d / "key.env"; k.write_text("ANTHROPIC_API_KEY=test-only\n"); k.chmod(0o600)   # a fixture value: the model is usable
         a = type("A", (), {"unit": "x1-a", "kind": "implement", "tier": "normal", "host": None, "model": "m", "brief": str(b), "cwd": None, "budget": None,
                            "test_host": None, "allow_main": False, "of": None, "report": None, "resume_of": None, "item": item, "dry_run": False,
                            "new_worktree": None, "from_ref": None, "auto": True})()
         def nowhere(*a, **k): raise AssertionError("the launch reached a host command (pueue, ssh, tmux)")
-        with mock.patch.object(janus, "probe_all", lambda cfg: {"here": host_probe(name="here")}), mock.patch.object(janus, "herdr_agents", lambda cfg: {}), \
+        with mock.patch.object(janus, "probe_all", lambda cfg: (on_probe(), {"here": host_probe(name="here")})[1]), mock.patch.object(janus, "herdr_agents", lambda cfg: {}), \
              mock.patch.object(janus, "X", nowhere), mock.patch.object(janus, "hrun", nowhere), mock.patch.object(janus, "herdr", nowhere), self.cfg.writer():
             with self.assertRaises(janus.Err) as e: janus.cmd_launch(self.cfg, a)
         self.assertFalse((self.d / ".janus/out/x1-a").exists()); self.assertFalse([x for x in self.w.writes if x[0] == "create"])
@@ -468,6 +654,13 @@ class FollowUp(LandingBase):
         i["labels"] = ["backlog", "backlog-ready", "actor:owner"]; self.assertIn("no longer eligible", self.auto())
         i["labels"] = ["backlog", "backlog-ready"]; self.w.ready = set(); self.assertIn("no longer eligible", self.auto())
         self.w.ready = None; self.w.fail_backlog = True; self.assertIn("beads", self.auto())
+
+    def test_auto_launch_refuses_a_closed_name_after_plan_and_checks_brief_link(self):
+        self.w.units = []; self.w.bead("task-a")
+        self.w.closed.append({"id": "old", "title": "unit:x1-a", "status": "closed"})
+        self.assertIn("spent", self.auto("task-a"))
+        self.w.closed.clear()
+        self.assertIn("ITEM", self.auto("task-a", on_probe=lambda: (self.d / ".janus/briefs/x1-a.md").write_text("ITEM: task-b\n")))
 
     def test_3_a_unit_naming_the_bead_id_covers_its_checklist_item(self):
         """Catches: a historical unit whose item is the bead id (orch-7) not covering checklist item X1, so fill dispatched X1 again,
@@ -605,6 +798,34 @@ class HoldRelease(unittest.TestCase):
         return out(janus.cmd_backlog, self.cfg, type("A", (), {"action": "set", "args": [item, v], "unit": None})())[1]
     def labels(self): return {i["external_ref"]: [l for l in i["labels"] if l.startswith("hold:")] for i in self.w.backlog}
 
+    def test_timed_hold_on_ordinary_bead_lists_setter_and_wakes_at_review(self):
+        self.cfg.c.pop("backlog"); bead = self.w.bead("task-a")
+        a = type("A", (), {"action": "set", "args": ["task-a", "hold=waiting"], "review_at": None})()
+        with mock.patch.object(janus, "now", return_value=1000), mock.patch.dict(os.environ, {"BD_ACTOR": "Overnight Ops"}):
+            out(janus.cmd_backlog, self.cfg, a)
+            listing = out(janus.cmd_backlog, self.cfg, type("A", (), {"action": "list"})())[1]
+            self.assertIn("Overnight Ops", listing); self.assertIn("task-a", listing)
+            self.assertTrue(janus.has_future_hold(self.cfg, "task-a"))
+        (self.dr / "task-a.md").write_text("HOLD: also waiting\n")
+        with mock.patch.object(janus, "now", return_value=4600):
+            self.assertIn("hold-review:task-a", dict(janus.backlog_findings(self.cfg, {}, [{"name": "work", "item": "task-a"}])))
+            self.assertIsNotNone(janus.item_eligible(self.cfg, "task-a", []))
+            a.review_at = "1970-01-01T03:00:00+00:00"
+            out(janus.cmd_backlog, self.cfg, a); self.assertTrue(janus.has_future_hold(self.cfg, "task-a"))
+            writes = list(self.w.writes); out(janus.cmd_backlog, self.cfg, a); self.assertEqual(writes, self.w.writes)
+            self.cfg.run.dry = True; a.review_at = "garbage"
+            with self.assertRaises(janus.Err): out(janus.cmd_backlog, self.cfg, a)
+            self.assertEqual(writes, self.w.writes); self.cfg.run.dry = False
+            self.set("task-a", "hold=off")
+            self.assertEqual(bead["labels"], [])
+            self.assertIn("RELEASED-HOLD:", (self.dr / "task-a.md").read_text())
+            self.assertIsNone(janus.item_eligible(self.cfg, "task-a", []))
+
+    def test_invalid_review_label_cannot_defer_a_legacy_hold(self):
+        self.w.issue("X1", labels=["hold:parked", "hold-review:" + "9" * 80])
+        self.assertIn("hold-review:X1", dict(janus.backlog_findings(self.cfg, {}, [])))
+        self.assertFalse(janus.has_future_hold(self.cfg, "X1"))
+
     def test_every_alias_releases_every_source_keeping_reasons_and_is_idempotent(self):
         """Catches: hold=off clearing the beads label while a draft's HOLD: line kept the item held (and saying 'no longer held')."""
         for alias in ("hold=off", "hold=none", "hold=no", "hold=", "hold=OFF"):
@@ -702,7 +923,7 @@ class HeldVisible(unittest.TestCase):
         self.assertNotIn("X5", s.split("held on purpose")[1])
         F = dict(janus.backlog_findings(self.cfg, self.hs, []))
         self.assertNotIn("idle-with-backlog", F); self.assertNotIn("X1", F.get("idle-with-backlog:nobrief", "")); self.assertNotIn("X2", F.get("idle-with-backlog:nobrief", ""))
-        self.assertFalse(any("X1" in t or "X2" in t for k, t in F.items() if janus.FAMILIES.get(k.split(":")[0]) and janus.FAMILIES[k.split(":")[0]].recur))
+        self.assertIn("hold-review:X1", F); self.assertIn("hold-review:X2", F)
         line = janus.checklist_line(janus.checklist_totals(self.cfg, []), self.cfg.run.briefless, self.cfg.run.held)   # what janus status prints
         self.assertIn("2 held on purpose", line); self.assertIn("unlaunched brief x1-a waits", line)
         launched = []
@@ -729,17 +950,13 @@ class HeldVisible(unittest.TestCase):
 class Texts(unittest.TestCase):
     """idle:<host> is about non-backlog beads work; missing-brief messages name the configured briefs folder; the hook lets the
     orchestrator write briefs there and nowhere unrelated (no hook change)."""
-    def test_idle_host_names_non_backlog_work_without_brief_advice(self):
-        d, cfg = project(); hs = {"here": host_probe(avail_mb="64000", disk_gb="500", load="0")}
-        with mock.patch.object(janus, "ready_work", lambda cfg: [{"title": "fix the flaky probe"}]), mock.patch.object(janus, "other_projects", lambda cfg: []), \
-             mock.patch.object(janus, "room", lambda *a, **k: (2, "")):
-            F = dict(janus.host_findings(cfg, hs, []))
-        t = F["idle:here"]; self.assertIn("non-backlog beads work", t); self.assertIn("fix the flaky probe", t); self.assertNotIn("write a brief", t)
-        # 2026-11-18: the host had agent room but its build capacity was full, so fill refused while check called it idle
-        with mock.patch.object(janus, "ready_work", lambda cfg: [{"title": "fix the flaky probe"}]), mock.patch.object(janus, "other_projects", lambda cfg: []), \
-             mock.patch.object(janus, "room", lambda *a, **k: (2, "")), mock.patch.object(janus, "build_room", lambda *a, **k: (False, "here build capacity full")):
-            F = dict(janus.host_findings(cfg, hs, []))
-        self.assertNotIn("idle:here", F)
+    def test_covered_and_held_ordinary_beads_do_not_signal_idle_work(self):
+        d, cfg = project(); w = World(); w.patch(self); w.bead("task-a"); w.bead("task-b", ["hold:parked"])
+        hs = {"here": host_probe(name="here")}; units = [{"name": "active", "host": "here", "item": "task-a"}]
+        with mock.patch.object(janus, "other_projects", lambda cfg: []):
+            f = dict(janus.backlog_findings(cfg, hs, units) + janus.host_findings(cfg, hs, units))
+        self.assertFalse(any(k.startswith(("idle-with-backlog", "idle:")) for k in f), f)
+        self.assertIn("hold-review:task-b", f)
 
     def test_missing_brief_messages_and_the_hook_use_the_configured_folder(self):
         for conf, rel in ((CONF, ".janus/briefs"), (CONF + '[paths]\nbriefs = "work/briefs"\n', "work/briefs")):

@@ -36,7 +36,14 @@ class World:
         if cmd[0] == "bd":
             if "bd" in self.fail: return 1, "", "bd: dolt server unreachable (token=hunter2hunter2)"
             a = cmd[2:]; kind = a[0]
-            out = (self.closed_items if "backlog" in a and "closed" in a else self.closed if "closed" in a else self.units if "unit" in a else self.backlog if "backlog" in a else None) if kind == "list" else self.ready if kind == "ready" else None
+            out = None
+            if kind == "ready": out = self.ready
+            if kind == "list":
+                if "closed" in a: out = self.closed_items if "backlog" in a else self.closed
+                elif "unit" in a: out = self.units
+                else:
+                    ids = {b["id"] for b in self.backlog}
+                    out = [*self.backlog, *[{"status": "open", **i} for i in self.ready if i["id"] not in ids]]
             return (0, json.dumps(out), "") if out is not None else (1, "", f"unexpected bd {a}")
         host = "here" if cmd[:2] == ["sh", "-c"] else "far" if cmd[0] == "ssh" else None
         if host:
@@ -166,9 +173,10 @@ class States(Base):
                      {"id": "b-2", "title": "Item two", "labels": ["backlog", "actor:owner"], "external_ref": "backlog:two"},
                      {"id": "b-3", "title": "Item three", "labels": ["backlog"], "external_ref": "backlog:three"},
                      {"id": "b-4", "title": "Item four", "labels": ["backlog"], "external_ref": "backlog:four"}]
+        w.backlog[1]["labels"].insert(1, "actor:agent")  # a second owner label still keeps it out of fill
         w.units = [unit("u", item="one")]; w.probes["here"] = probe_text(tasks={"1": task(1, {"Running": {}})})
         self.collect()
-        self.assertEqual(self.states("Backlog"), {"plain ready work": "ready", "Item one": "open-unit", "Item two": "owner", "Item three": "ready", "Item four": "waiting"})
+        self.assertEqual(self.states("Backlog"), {"plain ready work": "no-brief", "Item one": "open-unit", "Item two": "owner", "Item three": "waiting", "Item four": "waiting"})
 
     def test_every_row_has_one_cell_per_column(self):
         """Catches: a tab whose rows have fewer cells than its columns (the Backlog tab crashed with IndexError once PROGRESS was added)."""
@@ -233,14 +241,14 @@ class ItemProgress(Base):
         b = {r.cells[0]: r for r in m.rows["Backlog"]}
         self.assertEqual((b["Item one"].state, b["Item one"].cells[1], b["Item one"].cells[2]), ("open-unit", "in progress", "2 done, 1 open: one-c"))
         self.assertEqual((b["Item two"].state, b["Item two"].cells[2]), ("units-done", "1 done"))
-        self.assertTrue(b["Item two"].cells[1].startswith("all units done"))
+        self.assertTrue(b["Item two"].cells[1].startswith("review for acceptance"))
         self.assertEqual(m.rows["Backlog"][0].cells[0], "Item two")                                  # what needs closing comes first
         self.assertIn("loose", next(r for r in m.rows["Overview"] if r.key == "o:no-item").cells[1])
         # a HOLD: line in the item's draft holds it for fill; the Backlog tab said "ready: janus fill launches it" (owner 2026-11-18)
         (self.d / ".janus/briefs/drafts").mkdir(parents=True, exist_ok=True); (self.d / ".janus/briefs/drafts/two.md").write_text("HOLD: waits for the owner\n")
         self.collect(); b = {r.cells[0]: r for r in self.model().rows["Backlog"]}
         self.assertEqual(b["Item two"].state, "held"); self.assertIn("waits for the owner", " ".join(b["Item two"].detail))
-        self.assertTrue(b["Item two"].cells[1].startswith("held, all its units done"), b["Item two"].cells[1])   # finished work behind a hold
+        self.assertTrue(b["Item two"].cells[1].startswith("held: review completed units"), b["Item two"].cells[1])   # finished work behind a hold
 
     def test_units_that_ended_without_done_are_told_apart(self):
         """Catches (owner 2026-11-18): 'ended otherwise' lumped a unit that stopped BLOCKED with one closed before it finished."""
@@ -358,7 +366,7 @@ class Stranded(Base):
         owner items counted as queued agent work."""
         w = self.w
         w.ready = [{"id": "b-1", "title": "Item one", "labels": ["backlog"]}, {"id": "b-2", "title": "Item two", "labels": ["backlog"]}]
-        w.backlog = [{"id": "b-1", "title": "backlog: Item one", "labels": ["backlog"], "external_ref": "backlog:one"}, {"id": "b-2", "title": "Item two", "labels": ["backlog"], "external_ref": "backlog:two"},
+        w.backlog = [{"id": "b-1", "title": "backlog: Item one", "labels": ["backlog", "backlog-ready"], "external_ref": "backlog:one"}, {"id": "b-2", "title": "Item two", "labels": ["backlog"], "external_ref": "backlog:two"},
                      {"id": "b-3", "title": "Item three", "labels": ["backlog", "actor:owner"], "external_ref": "backlog:three"}]
         w.units = [unit("s1", host="far", task=7, item="one"), unit("s2", host="far", task=8, item="two"), unit("l2", task=1, item="two")]
         w.probes["here"] = probe_text(tasks={"1": task(1, {"Running": {}})}); w.fail.add("far"); self.down("far", 120); self.collect(); m = self.model()

@@ -10,7 +10,7 @@ from janus.beads import Beads, unit_record
 from janus.context import Err, now, sh
 from janus.ledger import budget_of, ledger_read
 from janus.platform import herdr
-from janus.project import unit_tmux
+from janus.project import own_card, own_label, unit_tmux
 import json, re
 from pathlib import Path
 
@@ -196,7 +196,7 @@ def force_close_refusal(cfg, u, units):
 
 ENDED = ("done", "failed", "gone", "idle")
 
-WAIT_RX = re.compile(r"^[\s*>-]*(?P<w>[Ww](?i:aiting))\b\**:?\s*(.*)$", re.M)   # WAITING, Waiting, waiting: agents write all three (item 8)
+WAIT_RX = re.compile(r"^[ \t*>`#-]*(?:(?:state(?: *[/] *next(?: +command)?)?|next command)[ *`]*:[ *`]*)?(?P<w>waiting)\b\**:?\s*(.*)$", re.M | re.I)   # WAITING, Waiting, waiting: agents write all three (item 8)
 
 JOBREF = re.compile(r"(?<![\w/.-])([A-Za-z0-9][\w.-]*):(\d+)\b")
 
@@ -214,14 +214,14 @@ def park_jobs(cfg, text):
     (None, []) when there is no such park line."""
     out = (None, [])
     for m in WAIT_RX.finditer(text):
-        jobs = [f"{h}:{t}" for h, t in JOBREF.findall(m.group(2)) if h in cfg.hosts]
+        jobs = [f"{h}:{t}" for h, t in JOBREF.findall(m.group(2)) if cfg is None or h in cfg.hosts]
         # WAIT_RX's `\s*` spans the line break: ids caught from the line AFTER the park word are the start of a list
         gap = text[m.end("w"):m.start(2)]; own = bool(jobs) and not any(c in gap for c in LINE_BREAKS)
         for line in ([] if own else text[m.end():].splitlines()):
             st = line.strip()
             if not st: continue
             if st.startswith("VERDICT:"): break
-            if ID_LIST.match(line): jobs.extend(f"{h}:{t}" for h, t in JOBREF.findall(line) if h in cfg.hosts); continue
+            if ID_LIST.match(line): jobs.extend(f"{h}:{t}" for h, t in JOBREF.findall(line) if cfg is None or h in cfg.hosts); continue
             if st.endswith(":") and not JOBREF.search(line): continue   # a header like `Jobs:` before the list
             break
         # finding A: the line index is a splitlines index, exactly like verdict's `text.splitlines()` (a form feed, U+2028 or
@@ -233,14 +233,43 @@ def report_text(cfg, u):
     try: return report_path(cfg, u).read_text()
     except OSError: return ""
 
-def waiting_line_jobs(cfg, u):
+def board_wait(cfg, u, text, hs):
+    """An owner-scoped board wait corroborated by the queue or a recorded submission for this turn."""
+    from janus.actions.jobs import recorded_jid
+    from janus.msgboard import epoch_of
+    from janus.transcripts import card_fields
+    card = card_fields(cfg, u["name"])
+    since = u.get("resumed_at") or u.get("started", 0)
+    if not own_card(cfg, card) or card.get("state") != "waiting": return []
+    updated = epoch_of(card.get("updated") or "")
+    if not updated or updated < since: return []
+    step = re.fullmatch(r"waiting(?: on)?(?: jobs?)?[: ]+(.+)", card.get("step", ""), re.I)
+    if not step or not ID_LIST.fullmatch(step[1]): return []
+    mentioned = set(JOBREF.findall(text)); jobs = []
+    for host, tid in JOBREF.findall(step[1]):
+        if host not in cfg.hosts or (host, tid) not in mentioned: return []
+        probe = (hs or {}).get(host, {})
+        task = ((probe.get("pueue") or {}).get("tasks") or {}).get(tid) if probe.get("ok") else None
+        if task is not None:
+            if own_label(cfg, task) != f"unit:{u['name']}": return []
+        else:
+            jid = recorded_jid(cfg, host, tid)
+            rec = cfg.jget(f"runs/jobs/{jid}.json") if jid else {}
+            if rec.get("unit") != u["name"] or rec.get("at", 0) < since: return []
+        jobs.append(f"{host}:{tid}")
+    return jobs
+
+
+def waiting_line_jobs(cfg, u, hs=None):
     """The jobs (<host>:<task>) named on the latest park line of the unit's report that it has not been resumed for yet. A resumed
     unit's report counts only once written after the unit started. Finding 1: the same reader verdict uses (park_jobs), so the two
     never disagree about whether the unit is parked."""
     try:
         if u.get("resume") and report_path(cfg, u).stat().st_mtime < u.get("started", 0): return []
     except OSError: return []
-    _, jobs = park_jobs(cfg, report_text(cfg, u))
+    text = report_text(cfg, u)
+    _, jobs = park_jobs(cfg, text)
+    if not jobs: jobs = board_wait(cfg, u, text, hs)
     done = set(u.get("handled_jobs", []))
     return [j for j in dict.fromkeys(jobs) if j not in done]
 
@@ -305,6 +334,11 @@ def busy_dead(u):
     """The busy mark of a launch or close whose process is gone, else None. Age alone never makes it dead: a slow live operation is not."""
     b = u.get("busy")
     if not b: return None
-    try: os.kill(int(b.get("pid", 0)), 0); alive = True
-    except (OSError, ValueError, TypeError): alive = False
+    if b.get("unconfirmed"): return b
+    try:
+        pid = int(b.get("pid", 0))
+        if pid <= 0: return b
+        os.kill(pid, 0); alive = True
+    except PermissionError: alive = True
+    except (OSError, ValueError, TypeError, OverflowError): alive = False
     return None if alive else b

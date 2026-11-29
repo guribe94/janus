@@ -13,7 +13,7 @@ from janus.cap import cap_call, cap_lib, cap_nums, capv, class_rows, host_cap
 from janus.context import Err, LockLost, JANUS_SELF, SSH, atomic_write, fl, hrun, now, pq, qp, say, sh, ts
 from janus.platform import ARCH, CACHE_ENV, MAXRSS_PY, cache_env_sh
 from janus.project import own_label, tag, untagged
-from janus.probe import MARK_KINDS, MARKS, host_facts, host_liveness, probe, probe_all, pueue, queue_snapshot
+from janus.probe import MARK_KINDS, MARKS, host_facts, host_liveness, mark_of, probe, probe_all, pueue, queue_snapshot
 from janus.templates import ADMIT
 from janus.units import agent_ended, unit_state
 
@@ -340,13 +340,14 @@ def finish_job(cfg, hn, h, tid, jid, quiet=False):
 # Late-binding placement (imp-sched item 2): a job that declares --needs (os, arch, features, devices, memory) instead of --host is
 # placed when it can start: on whichever host meets them and has room by its admission (the coordinator is a full worker). When none
 # has room now, a placement task waits in the coordinator's own pueue ("place" group) and dispatches the job to the first host that
-# has; a job pinned with --host stays there (a thrash stop re-queues it on the same host).
+# has. A named host is preferred when it can run the job.
 
 NEED_KEYS = {"os": "os", "arch": "arch", "feature": "features", "features": "features", "device": "devices", "devices": "devices", "mem": "mem_mb"}
 
 def parse_needs(items):
     """--needs values ("linux,x86_64", "device=usb", "mem=4G", "feature=podman+cargo") as {os, arch, features, devices, mem_mb}.
     A bare word must be one of the host's features or devices (its os and arch are features too)."""
+    if ",".join(items or []).strip().lower() == "none": return {}
     n = {"features": set(), "devices": set()}
     for it in ",".join(items or []).replace(" ", ",").split(","):
         if not it: continue
@@ -364,34 +365,87 @@ def parse_needs(items):
 def host_meets(cfg, n, f, needs):
     """(ok, why not) of host n's discovered facts f against parsed needs."""
     if not needs: return True, ""
-    if not f: return False, "never discovered (unreachable)"
-    have = set(f["features"]) | set(f["devices"]); miss = []
+    if not isinstance(f, dict) or not f: return False, "never discovered (unreachable)"
+    features = f.get("features"); devices = f.get("devices")
+    have_devices = set(devices) if isinstance(devices, (list, set, tuple)) else set()
+    have = (set(features) if isinstance(features, (list, set, tuple)) else set()) | have_devices
+    miss = []
     for k in ("os", "arch"):
         if needs.get(k) and f.get(k) != needs[k]: miss.append(f"{k} {f.get(k)}, not {needs[k]}")
-    miss += [f"no {x}" for x in sorted(needs["features"] - have)] + [f"no device {x}" for x in sorted(needs["devices"] - set(f["devices"]))]
+    miss += [f"no {x}" for x in sorted(needs["features"] - have)] + [f"no device {x}" for x in sorted(needs["devices"] - have_devices)]
     if needs.get("mem_mb") and cap_nums(cfg, cfg.hosts[n])["memcap"] < needs["mem_mb"]:
         miss.append(f"{cap_nums(cfg, cfg.hosts[n])['memcap']} MB for jobs, needs {needs['mem_mb']}")
     return not miss, ", ".join(miss)
 
-def place_job(cfg, lane, needs):
-    """(host with room now or None, one line per host). Room: the host's admission would admit a job now (cap_admit) and its
-    free reservations exceed the jobs already waiting there; among those, the most room left."""
-    fs = host_facts(cfg, refresh="stale"); lines, cands = [], []
-    for n, h in cfg.hosts.items():
+def job_needs(items, usb):
+    needs = parse_needs(items)
+    if usb:
+        needs.setdefault("features", set())
+        needs.setdefault("devices", set()).add("usb")
+    return needs
+
+def placement_states(cfg):
+    marks = cfg.jget(MARKS)
+    return {n: mark_of(marks, n) or state for n, (state, _) in host_liveness(cfg, mk=marks).items()}
+
+def fallback_reason(cfg, n, p, assigned):
+    """Whether a substitute build lane is allowed to take this work now."""
+    permitted = cfg.c.get("project", {}).get("fallback_hosts", [])
+    if assigned and (not isinstance(permitted, list) or n not in permitted):
+        return "not in project.fallback_hosts"
+    if not cfg.hosts[n].get("defer_fallback_during_usb"): return None
+    for tid, task in ((p.get("pueue") or {}).get("tasks") or {}).items():
+        state = task.get("status")
+        if isinstance(state, dict): state = next(iter(state), None)
+        if task.get("group") != "jobs" or state not in ("Running", "Queued"): continue
+        jid = job_of(task)
+        if not jid or Path(jid).name != jid: continue
+        if jid.endswith("-usb"): return f"USB job {n}:{tid} is unfinished"
+        # Existing coordinator job records predate the USB marker in the pueue command.
+        record = cfg.jget(f"runs/jobs/{jid}.json")
+        if record.get("usb") and record.get("host") == n and str(record.get("task")) == str(tid):
+            return f"USB job {n}:{tid} is unfinished"
+    return None
+
+def place_job(cfg, lane, needs, preferred=None, host_only=False, failed=None, assigned=False, substitute_for=None):
+    """Prefer the requested host when it has room, then the capable, reachable host with most spare room."""
+    fs = host_facts(cfg, refresh="stale") if needs else {}
+    states = placement_states(cfg)
+    lines, cands = [], []
+    incompatible = None
+    if preferred and preferred not in cfg.hosts: lines.append(f"{preferred}: not configured")
+    for n in cfg.hosts:
+        if host_only and n != preferred: continue
+        if n in (failed or {}):
+            lines.append(f"{n}: {failed[n]}"); continue
         ok, why = host_meets(cfg, n, fs.get(n), needs)
         if ok: cands.append(n)
+        elif assigned and n == preferred:
+            cands.append(n); incompatible = f"assigned host {n} does not meet --needs ({why})"
         else: lines.append(f"{n}: does not meet the needs ({why})")
     if not cands: raise Err("no host meets --needs: " + "; ".join(lines))
-    with cf.ThreadPoolExecutor(8) as ex: hs = dict(zip(cands, ex.map(lambda n: probe(n, cfg.hosts[n], ro=True, cfg=cfg), cands)))
-    best, score = None, None
+    available = []
     for n in cands:
-        p = hs[n]
-        if not p["ok"]: lines.append(f"{n}: meets the needs; unreachable ({p['err']})"); continue
+        if states[n] not in MARK_KINDS: available.append(n)
+        else: lines.append(f"{n}: {states[n]}")
+    with cf.ThreadPoolExecutor(8) as ex:
+        hs = dict(zip(available, ex.map(lambda n: probe(n, cfg.hosts[n], ro=True, cfg=cfg), available)))
+    best, score = None, None
+    for n, p in hs.items():
+        if not p["ok"]: lines.append(f"{n}: unreachable"); continue
+        if (p.get("pueue") or {}).get("tasks") is None: lines.append(f"{n}: queue unavailable"); continue
+        if n == preferred and incompatible: raise Err(incompatible)
+        if n != (substitute_for or preferred):
+            reason = fallback_reason(cfg, n, p, assigned)
+            if reason: lines.append(f"{n}: {reason}"); continue
         hc = host_cap(cfg, n, p, []); adm = p.get("cap_admit", "yes").strip()
         room = adm == "yes" and not hc["pause"] and hc["free"] > hc["queued"]
         lines.append(f"{n}: meets the needs; " + (f"room now ({hc['free']} free, {hc['queued']} waiting)" if room else
                      f"full (admission: {adm}; {hc['free']} free, {hc['queued']} waiting)"))
-        if room and (score is None or hc["free"] - hc["queued"] > score): best, score = n, hc["free"] - hc["queued"]
+        rank = (n == preferred, hc["free"] - hc["queued"])
+        if room and (score is None or rank > score): best, score = n, rank
+        # A host-only worktree can safely wait in this host's normal admission.
+        if host_only or (assigned and n == preferred): return n, lines
     return best, lines
 
 def job_class(cfg, hn, h, cmd):
@@ -406,56 +460,208 @@ def broad_why(cfg, hn, h, cmd):
     return lane.broad_why(cmd, cfg.capc.get("broad_patterns", lane.BROAD_PATTERNS), lim, cls, int(cap_call(h, f"cap_secs {shlex.quote(cls)}", cap_lib(cfg, hn, h)) or 0))
 
 def record_job(cfg, ref, jid, src, spec):
-    """The tree a job uses, for janus busy (dropped once the job has ended), and what it ran, so a thrash stop can re-queue it."""
+    """The active tree record and the job history used for collection and re-queue."""
     if cfg.run.dry: return
-    bd_ = cfg.f("runs") / "busy"; bd_.mkdir(parents=True, exist_ok=True); (bd_ / jid).write_text(f"{ref}\t{src}\n")
-    js = cfg.f("runs") / "jobs"; js.mkdir(parents=True, exist_ok=True)
-    (js / f"{jid}.json").write_text(json.dumps({"host": ref.split(":")[0], "task": ref.split(":")[1], **spec, "at": int(now())}))
+    host, task = ref.split(":")
+    runs = cfg.f("runs")
+    atomic_write(runs / "busy" / jid, f"{ref}\t{src}\n")
+    atomic_write(runs / "jobs" / f"{jid}.json", json.dumps({**spec, "host": host, "task": task, "at": now()}))
 
-def queue_placement(cfg, a, src, cmd, jid, label):
+def retire_job(cfg, jid, spec=None):
+    """Tidy still needs the busy pointer to find the history after pueue removes a terminal task."""
+    if cfg.run.dry or cfg.run.ro: return
+    path = f"runs/jobs/{jid}.json"
+    spec = spec or cfg.jget(path)
+    if spec and not spec.get("terminal"):
+        cfg.jput(path, {**spec, "terminal": True})
+
+def pending_path(cfg, jid):
+    return cfg.f("runs") / "jobs" / f"{jid}.pending"
+
+def pending_request(cfg, jid, host, reason, phase, spec):
+    """A placement that still needs an owner decision or confirmation from pueue."""
+    if phase == "refused":
+        jid = "refused-" + spec["intent"]
+        msg = f"{reason}. Retry after fixing placement or withdraw with janus cancel request-{jid}"
+    else:
+        msg = (f"{reason}. Inspect the queue on {host} for {jid} before retrying. "
+               f"After verifying its outcome, clear the local request with janus cancel request-{jid} --force")
+    if cfg.run.dry: return reason
+    with cfg.writer():
+        if phase == "submission": guard_resubmission(cfg, spec)
+        atomic_write(pending_path(cfg, jid), json.dumps({"host": host, "reason": msg, "phase": phase, "spec": spec}))
+    return msg
+
+def dispatched(cfg, spec):
+    """A wrapper can dispatch before the original caller receives its queue ID."""
+    pending_path(cfg, "refused-" + spec["intent"]).unlink(missing_ok=True)
+    if spec.get("wrapper"): pending_path(cfg, spec["wrapper"]).unlink(missing_ok=True)
+
+def guard_resubmission(cfg, spec):
+    """A retry after lost acknowledgement must reconcile the first submission before adding another."""
+    wrapper = spec.get("wrapper")
+    for f in (cfg.f("runs") / "jobs").glob("*.pending"):
+        if f.stem == wrapper: continue
+        try: request = json.loads(f.read_text())
+        except (OSError, ValueError): continue
+        if request["phase"] != "submission" or request["spec"].get("intent") != spec["intent"]: continue
+        record = cfg.jget(f"runs/jobs/{f.stem}.json")
+        if record: raise Err(f"Placement already queued as {record['host']}:{record['task']}")
+        raise Err(request["reason"])
+
+def job_placement_findings(cfg, hs):
+    """Unplaced requests and active jobs with no usable host, using the check's existing queue snapshots."""
+    runs = cfg.f("runs"); states = placement_states(cfg); out = []
+    write = not cfg.run.dry and not cfg.run.ro
+    for f in sorted((runs / "jobs").glob("*.pending")):
+        try: request = json.loads(f.read_text())
+        except (OSError, ValueError): continue
+        jid = f.stem; hn = request["host"]; phase = request["phase"]; reason = request["reason"]
+        if phase != "refused":
+            wrapper = request["spec"]["lane"] == "place"
+            record = cfg.jget(f"runs/jobs/{jid}.json")
+            if record and not wrapper:
+                if write: f.unlink(missing_ok=True)
+                continue
+            if record: phase = "waiting"
+            p = hs.get(hn) or {}; tasks = (p.get("pueue") or {}).get("tasks") if p.get("ok") else None
+            match = next(((tid, t) for tid, t in (tasks or {}).items() if own_label(cfg, t) is not None and
+                          (job_of(t) == jid or (wrapper and f"JANUS_WRAP={jid} " in t.get("command", "")))), None)
+            if match:
+                tid, task = match
+                if task_rc(task) is not None or not wrapper:
+                    if write:
+                        record_job(cfg, f"{hn}:{tid}", jid, request["spec"]["wt"], request["spec"])
+                        f.unlink(missing_ok=True)
+                        dispatched(cfg, request["spec"])
+                    continue
+                if write and not record: record_job(cfg, f"{hn}:{tid}", jid, request["spec"]["wt"], request["spec"])
+                reason = f"{hn}:{tid} waits for a capable host with room; janus cancel {hn}:{tid} withdraws it"
+            elif phase == "waiting":
+                ref = f"{hn}:{record['task']}"
+                if tasks is not None and record["at"] < p.get("observed_at", 0):
+                    if write: f.unlink(missing_ok=True)
+                    continue
+                reason = f"{ref} waits for a capable host with room; janus cancel {ref} withdraws it"
+        if phase == "waiting" and request["spec"].get("placement_reason"):
+            reason += f" (at submission: {request['spec']['placement_reason']})"
+        out.append((f"placement:job:request-{jid}", reason))
+    for busy in sorted((runs / "busy").glob("*")):
+        if busy.name.startswith("."): continue
+        try: ref, src = busy.read_text().strip().split("\t", 1)
+        except (OSError, ValueError): continue
+        spec = cfg.jget(f"runs/jobs/{busy.name}.json")
+        if spec.get("terminal"): continue
+        hn, _, tid = ref.partition(":"); p = hs.get(hn) or {}
+        tasks = (p.get("pueue") or {}).get("tasks") if p.get("ok") else None
+        t = (tasks or {}).get(tid)
+        finished_file = (runs / f"{busy.name}.rc").is_file()
+        try: mtime = busy.stat().st_mtime
+        except FileNotFoundError: continue
+        snapshot_is_newer = mtime <= p.get("observed_at", 0)
+        same_job = t and (job_of(t) == busy.name or f"JANUS_WRAP={busy.name} " in t.get("command", ""))
+        ended = same_job and task_rc(t) is not None
+        removed = tasks is not None and not same_job and snapshot_is_newer
+        if ended or finished_file or removed:
+            if write: retire_job(cfg, busy.name, spec or {"host": hn, "task": tid, "wt": src, "at": mtime})
+            continue
+        if hn in states and states[hn] not in MARK_KINDS and tasks is not None: continue
+        reason = states.get(hn, "removed from configuration")
+        if reason == "up": reason = "queue unavailable" if p.get("ok") else "unreachable"
+        out.append((f"placement:job:{busy.name}", f"Job {ref} ({busy.name}) is on {hn} ({reason}); verify its outcome before retrying"))
+    return out
+
+def queue_placement(cfg, a, src, cmd, jid, label, spec):
     """No host meeting the needs has room now: a placement task in the coordinator's "place" group runs janus run --place-wait,
     which dispatches the job to the first host with room and waits for it (its exit code is the job's). JANUS_WRAP: janus cancel
-    of the placement task follows the job it dispatched."""
+    identifies the wrapper until the child dispatches."""
     ln = next((n for n, h in cfg.hosts.items() if h.get("local")), None)
-    if not ln: raise Err("no host meeting --needs has room now, and there is no local host (the coordinator) to wait on")
+    if not ln or placement_states(cfg)[ln] in MARK_KINDS:
+        raise Err(pending_request(cfg, jid, a.host, "No capable host with room and no available coordinator for placement", "refused", spec))
     h = cfg.hosts[ln]; tok = f"place-{jid}"
-    argv = [sys.executable, str(JANUS_SELF), "run", "--needs", ",".join(a.needs), "--lane", a.lane, "--wt", src, "--place-wait"]
-    argv += [x for k, v in (("--unit", a.unit), ("--subdir", a.subdir), ("--priority", a.priority or None), ("--broad", getattr(a, "broad", None))) if v for x in (k, str(v))]
-    argv = ["env", f"JANUS_TQ={int(now())}", *argv]   # the job's queue wait counts from now
+    argv = [sys.executable, str(JANUS_SELF), "run", "--needs", ",".join(a.needs or ["none"]), "--lane", a.lane, "--wt", src, "--place-wait"]
+    if a.host and not spec.get("use_assignment"): argv += ["--host", spec.get("substitute_for") or a.host]
+    argv += [x for k, v in (("--unit", spec["unit"]), ("--subdir", a.subdir), ("--priority", a.priority or None), ("--broad", getattr(a, "broad", None))) if v for x in (k, str(v))]
+    argv = ["env", f"JANUS_TQ={int(now())}", *(["JANUS_LOCAL_TREE_ONLY=1"] if spec.get("local_tree_only") else []), *argv]   # the job's queue wait counts from now
     argv += ["--usb"] * bool(a.usb) + ["--allow-unmerged"] * bool(a.allow_unmerged) + ["--no-cache"] * bool(getattr(a, "no_cache", False))
     argv += (["--inputs", *a.inputs] if getattr(a, "inputs", None) else []) + ["--", cmd]
     if cfg.run.dry: say(f"+ [{ln}] pueue add -g place -l {label} -- env JANUS_WRAP={tok} {shlex.join(argv[2:])}"); return
+    spec = {**spec, "lane": "place"}
+    uncertain = pending_request(cfg, tok, ln, f"Placement submission on {ln} has no confirmed task ID", "submission", spec)
     rc, o, e = hrun(h, f"{ensure_lanes(h, cfg)}; {pueue(h)} add -g place -l {shlex.quote(label)} -w {qp(str(cfg.root))} --print-task-id -- "
                        + pq(f"env JANUS_WRAP={tok} {shlex.join(argv)}"))
-    if rc: raise Err(f"pueue add on {ln} failed: {(e or o).strip()[-120:]}")
-    tid = o.strip().splitlines()[-1]; record_job(cfg, f"{ln}:{tid}", tok, src, {"lane": "place", "unit": a.unit, "wt": src, "cmd": cmd, "needs": a.needs})
+    tid = (o.strip().splitlines() or [""])[-1]
+    if rc or not tid.isdigit(): raise Err(uncertain)
+    record_job(cfg, f"{ln}:{tid}", tok, src, spec)
+    dispatched(cfg, spec)
     print(f"janus: no host meeting the needs has room now: placement queued as {ln}:{tid}; it dispatches the job to the first host with room", file=sys.stderr)
     if a.no_wait: say(f"{ln}:{tid}"); return
     subprocess.run(["sh", "-c", f"{pueue(h)} wait -q {int(tid)}; {pueue(h)} log {int(tid)} --full"])
-    return task_rc(task_status(h, tid))
+    rc = task_rc(task_status(h, tid))
+    if rc is not None:
+        retire_job(cfg, tok)
+        pending_path(cfg, tok).unlink(missing_ok=True)
+    return rc
 
 def remote_tree(cfg, a, needs, unit):
     """--wt HOST:PATH (a path on that host, not here): the path, with a.host set to it; None for a local --wt. From the Mac a
     rigpc unit's copy could not be named (the path had to exist here, and was then synced over the host's own tree). Refused: a
-    local host, a different --host, --needs, and another open unit's copy (its agent works there)."""
+    local host, a different --host, and another open unit's copy (its agent works there)."""
     m = re.fullmatch(r"([A-Za-z0-9][\w.-]*):((?:/|\$HOME/|~/).+)", a.wt or "")
-    if not m or m.group(1) not in cfg.hosts: return None
-    hn, p = m.groups(); h = cfg.hosts[hn]
+    if not m: return None
+    hn, p = m.groups(); h = cfg.hosts.get(hn, {})
     if h.get("local"): raise Err(f"--wt {a.wt}: {hn} is this machine: give the path alone")
     if a.host and a.host != hn: raise Err(f"--wt {a.wt} is on {hn}, not --host {a.host}")
-    if needs: raise Err(f"--wt {a.wt} runs where the tree is: drop --needs")
+    a.host = hn
+    if hn not in cfg.hosts: return p
     try: units = Beads(cfg).units()
     except Err as e: raise Err(f"refused: beads cannot be read to check whose tree {a.wt} is ({e})")
     other = [u["name"] for u in units if u.get("host") == hn and u.get("rcwd") == p and u["name"] != unit]
     if other: raise Err(f"refused: {a.wt} is the copy open unit {other[0]} works in (run as that unit: --unit {other[0]})")
-    a.host = hn; return p
+    return p
+
+def assigned_job(cfg, unit, requested):
+    """The open unit's build lane and the conjunction of its requirements and this job's."""
+    owner = next((u for u in Beads(cfg).units() if u["name"] == unit), None)
+    if not owner: raise Err(f"cannot find build assignment for unit {unit}")
+    host = owner.get("preferred_build") or owner.get("build") or owner.get("host")
+    if not host: raise Err(f"unit {unit} has no recorded build host")
+    words = owner.get("build_needs")
+    if not words and owner.get("brief") and Path(owner["brief"]).is_file():
+        from janus.actions.launch import placement_inputs
+        _, _, words = placement_inputs(cfg, unit, Path(owner["brief"]).read_text())
+    base = parse_needs([words]) if words else {}
+    if not base: return host, requested, owner.get("implicit_project_root")
+    extra = parse_needs(requested)
+    merged = sorted(base["features"] | extra.get("features", set()))
+    merged += ["device=" + d for d in sorted(base["devices"] | extra.get("devices", set()))]
+    for k in ("os", "arch"):
+        if base.get(k) and extra.get(k) and base[k] != extra[k]:
+            raise Err(f"--needs {k}={extra[k]} conflicts with unit {unit}'s {k}={base[k]}")
+        value = base.get(k) or extra.get(k)
+        if value: merged.append(f"{k}={value}")
+    mb = max(base.get("mem_mb", 0), extra.get("mem_mb", 0))
+    if mb: merged.append(f"mem={mb}M")
+    return host, merged, owner.get("implicit_project_root")
 
 def cmd_run(cfg, a):
-    needs = parse_needs(getattr(a, "needs", None))
+    if cfg.run.dry: cfg.run.ro = True
+    requested = getattr(a, "needs", None)
+    actor = os.environ.get("JANUS_UNIT") if os.environ.get("JANUS_ROLE") == "agent" else None
+    if actor and a.unit and a.unit != actor: raise Err(f"agent {actor} cannot submit a job for unit {a.unit}")
     unit = a.unit or os.environ.get("JANUS_UNIT")
-    rwt = remote_tree(cfg, a, needs, unit)   # --wt HOST:PATH: a tree that is already on that host (a remote unit's copy), never synced
-    if not a.host and not needs: raise Err("give --host <host> (the job stays there) or --needs <requirements> (placed where they are met and there is room)")
-    if a.host and a.host not in cfg.hosts: raise Err(f"unknown host {a.host}")
+    if actor: a.host = None   # the live assignment supersedes an agent's cached --host
+    rwt = remote_tree(cfg, a, None, unit)
+    inherit = bool(unit and (actor or not a.host))
+    original_needs = requested
+    if inherit:
+        assigned, requested, scoped = assigned_job(cfg, unit, requested)
+        if rwt and a.host != assigned: raise Err(f"worktree {a.wt} is on {a.host}; unit {unit} builds on {assigned}")
+        a.host = assigned
+        a.needs = requested
+        if scoped and Path(a.wt).resolve() == cfg.root.resolve(): a.local_tree_only = True
+    needs = job_needs(requested, a.usb)
+    if not a.host and not requested: raise Err("give --host <preferred host> or --needs <requirements> (none for any host)")
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd: raise Err("no command")
     cmd = cmd[0] if len(cmd) == 1 else shlex.join(cmd)   # one argument is shell text; several are quoted words
@@ -463,30 +669,83 @@ def cmd_run(cfg, a):
     if not rwt and not Path(src).is_dir(): raise Err(f"worktree {src} not found")
     why = None if rwt else tree_guard(src)
     if why and not a.allow_unmerged: raise Err(f"refused: {src} {why} (--allow-unmerged to run anyway)")
-    jid = f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)[:40]}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}"
-    keys = {}   # --inputs: the result cache (janus/cache.py); a key that already passed on a host this job may run on is not run again
-    if getattr(a, "inputs", None) and not cfg.run.dry and not rwt:
-        hh = input_hashes(Path(src), a.inputs); facts = host_facts(cfg, refresh="stale")
+    jid = f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)[:40]}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}-{time.time_ns() % 1000000000}"
+    if a.usb: jid += "-usb"
+    label = tag(cfg, f"unit:{unit}" if unit else f"run:{name}")
+    spec = {"lane": a.lane, "unit": unit, "wt": a.wt if rwt else src, "cmd": cmd, "subdir": a.subdir,
+            "usb": bool(a.usb), "priority": a.priority, "needs": requested, "pinned": bool(rwt),
+            "broad": getattr(a, "broad", None), "inputs": getattr(a, "inputs", None), "no_cache": getattr(a, "no_cache", False),
+            "requeued": getattr(a, "requeued", None)}
+    if getattr(a, "substitute_for", None): spec["substitute_for"] = a.substitute_for
+    if unit:
+        spec["assigned_host"] = a.host
+        spec["use_assignment"] = inherit
+    if not rwt and (getattr(a, "local_tree_only", False) or os.environ.get("JANUS_LOCAL_TREE_ONLY") == "1"):
+        spec["local_tree_only"] = True
+    if not rwt and Path(src) == cfg.root.resolve():
+        spec["root_destination"] = getattr(a, "root_destination", a.host)
+    identity = {**spec, "needs": {k: sorted(v) if isinstance(v, set) else v for k, v in needs.items()}}
+    identity.pop("assigned_host", None)
+    identity.pop("use_assignment", None)
+    identity.pop("substitute_for", None)
+    spec["intent"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+    placement = bool(getattr(a, "place_wait", False))
+    token = os.environ.get("JANUS_WRAP", "")
+    if placement and re.fullmatch(r"place-[\w-]+", token): spec["wrapper"] = token
+    guard_resubmission(cfg, spec)
+    # A new destination may receive a portable worktree. Transferring the entire project needs a named destination.
+    excluded = {n: "whole-project copy requires an explicit, scoped worktree" for n, h in cfg.hosts.items()
+                if not h.get("local") and (spec.get("local_tree_only") or
+                   ("root_destination" in spec and spec["root_destination"] != n))}
+    failed = {}
+    while True:
+        try: hn, lines = place_job(cfg, a.lane, needs, a.host, bool(rwt), excluded | failed, assigned=bool(unit), substitute_for=spec.get("substitute_for"))
+        except Err as e:
+            raise Err(pending_request(cfg, jid, a.host, f"Cannot place job for {spec['wt']}: {e}", "refused", spec))
+        why = "; ".join(lines)
+        if cfg.run.dry: say(f"placement: {why} -> {hn or 'waiting for a capable host'}")
+        if hn is None:
+            if rwt: raise Err(pending_request(cfg, jid, a.host, f"Worktree {a.wt} is available only on {a.host} ({why})", "refused", spec))
+            if placement and not cfg.run.dry:
+                time.sleep(int(os.environ.get("JANUS_PLACE_POLL_S", "30")))
+                failed.clear()
+                if inherit:
+                    a.host, a.needs, scoped = assigned_job(cfg, unit, original_needs)
+                    needs = job_needs(a.needs, a.usb)
+                    spec.update(assigned_host=a.host, needs=a.needs)
+                    if scoped and Path(src) == cfg.root.resolve():
+                        for n, h in cfg.hosts.items():
+                            if not h.get("local"): excluded[n] = "unit's implicit project root stays local"
+                continue
+            spec["placement_reason"] = why
+            if not cfg.run.dry: print(f"janus: waiting for placement ({why})", file=sys.stderr)
+            return queue_placement(cfg, a, src, cmd, jid, label, spec)
+        if hn != a.host: print(f"janus: placed on {hn} ({why})", file=sys.stderr)
+        try: return submit_job(cfg, a, hn, jid, label, src, rwt, spec)
+        except JobPreparationError as e:
+            if unit and hn == a.host:
+                current = probe(hn, cfg.hosts[hn], ro=True, cfg=cfg)
+                if current.get("ok") and (current.get("pueue") or {}).get("tasks") is not None:
+                    raise Err(pending_request(cfg, jid, hn, str(e), "refused", spec))
+            failed[hn] = str(e)
+
+class JobPreparationError(Err):
+    """The host failed before pueue add, so a portable job may try another host."""
+
+def submit_job(cfg, a, hn, jid, label, src, rwt, spec):
+    name = Path(src).name; cmd = spec["cmd"]
+    h = cfg.hosts[hn]
+    key = None
+    if spec["inputs"] and not cfg.run.dry and not rwt:
+        hh = input_hashes(Path(src), a.inputs)
         if hh is None: print(f"janus: --inputs ignored: {src} is not a git checkout (nothing is cached)", file=sys.stderr)
-        for n in ([a.host] if a.host else [n for n in cfg.hosts if host_meets(cfg, n, facts.get(n), needs)[0]]) if hh is not None else []:
-            k = cache_key(cfg, n, facts.get(n), cmd, a.subdir, hh)
-            if k: keys[n] = k
-        for k in dict.fromkeys(keys.values()) if not getattr(a, "no_cache", False) else []:
-            r = cache_lookup(cfg, k)
-            if r: say(f"CACHED PASS {k} from {r['host']}:{r['task']} {ts(r['t'])}"); return 0
-    label = tag(cfg, f"unit:{unit}" if unit else f"run:{name}")   # unit:<name>@<project>: check reports it once that unit is closed (M3)
-    if a.host and needs:
-        ok, why = host_meets(cfg, a.host, host_facts(cfg, refresh="stale").get(a.host), needs)
-        if not ok: raise Err(f"refused: {a.host} does not meet --needs ({why})")
-    elif not a.host:
-        if cfg.run.dry: cfg.run.ro = True   # a dry run saves nothing (not even the discovery)
-        best, lines = place_job(cfg, a.lane, needs)
-        while best is None and getattr(a, "place_wait", False):   # the placement task: wait until a host has room
-            time.sleep(int(os.environ.get("JANUS_PLACE_POLL_S", "30"))); best, lines = place_job(cfg, a.lane, needs)
-        if cfg.run.dry: say("placement: " + "; ".join(lines) + f" -> {best or 'no room now: a placement task waits for the first host with room'}")
-        if best is None: return queue_placement(cfg, a, src, cmd, jid, label)
-        a.host = best; print(f"janus: placed on {best} (" + "; ".join(lines) + ")", file=sys.stderr)
-    hn = a.host; h = cfg.hosts[hn]
+        else: key = cache_key(cfg, hn, host_facts(cfg, refresh="stale").get(hn), cmd, a.subdir, hh)
+        if key and not spec["no_cache"]:
+            r = cache_lookup(cfg, key)
+            if r:
+                dispatched(cfg, spec)
+                say(f"CACHED PASS {key} from {r['host']}:{r['task']} {ts(r['t'])}")
+                return 0
     broad = getattr(a, "broad", None)
     if a.lane == "jobs":   # the whole-suite guard, by the rigor level (rigor.R broad): an agent's own level, else the project's
         agent = os.environ.get("JANUS_ROLE") == "agent"; lv = os.environ.get("JANUS_RIGOR", "")
@@ -497,24 +756,34 @@ def cmd_run(cfg, a):
         if no: raise Err(f"refused: {no}")
     if broad: print(f"janus: broad run ({broad}): low priority", file=sys.stderr)
     if cfg.run.dry: say(job_script(cfg, hn, h, a, name, cmd, jid, wd=rwt)); return
-    if rwt:
-        if hrun(h, f"test -d {qp(rwt)}")[0]: raise Err(f"no tree {rwt} on {hn}")
-    elif not h.get("local"): sync_wt(cfg, hn, h, src, name)
-    rd = runs_dir(cfg, h)
-    if h.get("local"): Path(rd).mkdir(parents=True, exist_ok=True)
-    rc, o, e = write_cap(cfg, hn, h)   # the rule the job reads at its start
-    if rc: raise Err(f"writing the job to {hn} failed: {(e or o).strip()[-120:]}")
+    spec["broad"] = broad
+    try:
+        if rwt:
+            if hrun(h, f"test -d {qp(rwt)}")[0]: raise Err(f"cannot access worktree {a.wt}")
+        elif not h.get("local"): sync_wt(cfg, hn, h, src, name)
+        rd = runs_dir(cfg, h)
+        if h.get("local"): Path(rd).mkdir(parents=True, exist_ok=True)
+        rc, o, e = write_cap(cfg, hn, h)
+        if rc: raise Err(f"writing the job to {hn} failed")
+    except (Err, OSError) as e:
+        raise JobPreparationError(f"preparing the worktree or job files on {hn} failed") from e
+    script = job_script(cfg, hn, h, a, name, cmd, jid, wd=rwt)
     run = lambda c, inp=None: hrun(h, c, inp=inp)
-    rc, tid = lane.queue_job(run, pueue(h), ensure_lanes(h, cfg), rd, jid, job_script(cfg, hn, h, a, name, cmd, jid, wd=rwt), a.lane, label, a.priority, bool(broad))
-    if rc: raise Err(f"queueing on {hn} failed: {tid}")
-    record_job(cfg, f"{hn}:{tid}", jid, src, {"lane": a.lane, "unit": unit, "wt": src, "cmd": cmd, "subdir": a.subdir, "usb": bool(a.usb),
-                                              "priority": a.priority, "needs": getattr(a, "needs", None), "pinned": not needs, "broad": broad,
-                                              "requeued": getattr(a, "requeued", None)})   # row 215: the job this one replaces (re-queued once only)
+    uncertain = pending_request(cfg, jid, hn, f"Job submission on {hn} has no confirmed task ID", "submission", spec)
+    rc, tid = lane.queue_job(run, pueue(h), ensure_lanes(h, cfg), rd, jid, script, a.lane, label, a.priority, bool(broad))
+    if rc and tid.startswith("writing the job failed"):
+        pending_path(cfg, jid).unlink(missing_ok=True)
+        raise JobPreparationError(f"writing the job script on {hn} failed")
+    if rc or not str(tid).isdigit(): raise Err(uncertain)
+    record_job(cfg, f"{hn}:{tid}", jid, src, spec)
+    pending_path(cfg, jid).unlink(missing_ok=True)
+    dispatched(cfg, spec)
     print(f"janus: queued {hn}:{tid} ({a.lane}, {label}) job {jid}; collect with: janus collect {hn}:{tid}", file=sys.stderr)
-    if keys.get(hn): cache_record(cfg, keys[hn], hn, tid, jid, cmd)
+    if key: cache_record(cfg, key, hn, tid, jid, cmd)
     if a.no_wait: say(f"{hn}:{tid}"); return
     rc = finish_job(cfg, hn, h, tid, jid)
-    if keys.get(hn): cache_settle(cfg, keys[hn], rc)
+    if key: cache_settle(cfg, key, rc)
+    retire_job(cfg, jid)
     return rc
 
 def tree_guard(wt):
@@ -541,20 +810,22 @@ def busy_reasons(cfg, wt, hs=None, ps=None):
     for f in sorted(bdir.glob("*")) if bdir.is_dir() else []:
         try: ref, src = f.read_text().strip().split("\t", 1)
         except ValueError: continue
-        recs.append((f, ref, Path(src)))
-    hosts = {r.split(":")[0] for _, r, _ in recs}
+        spec = cfg.jget(f"runs/jobs/{f.name}.json")
+        if not spec.get("terminal"): recs.append((f, ref, Path(src), spec))
+    hosts = {r.split(":")[0] for _, r, _, _ in recs}
     units = []
     try: units = Beads(cfg).units()
     except Err: pass
     mine = [u for u in units if u.get("cwd") and Path(u["cwd"]).resolve() == wt]
     if hs is None:   # a unit's jobs may run on any host; job records name theirs
         hs = probe_all(cfg) if mine else {n: probe(n, cfg.hosts[n], cfg=cfg) for n in hosts if n in cfg.hosts}
-    for f, ref, src in recs:
+    for f, ref, src, spec in recs:
         hn, _, tid = ref.partition(":"); p = hs.get(hn) or {}
         t = ((p.get("pueue") or {}).get("tasks") or {}).get(tid)
         observed = p.get("ok") and (p.get("pueue") or {}).get("tasks") is not None
         if observed and (t is None or task_rc(t) is not None):
-            if not cfg.run.dry: f.unlink(missing_ok=True)   # ended or removed: the record goes
+            if spec: retire_job(cfg, f.name, spec)
+            elif not cfg.run.dry: f.unlink(missing_ok=True)   # no history for tidy to collect
             continue
         if src.resolve() == wt or wt in src.resolve().parents:
             state, _ = job_state(hs, ref)
@@ -638,13 +909,26 @@ def cancel_leftovers(cfg, ref, h):
     if cfg.run.dry: return [f"+ remove the records of {ref} (gone from {hn}'s pueue): {', '.join(jids)}"]
     rd = runs_dir(cfg, h)
     for j in jids:
-        for f in (cfg.f("runs") / "busy" / j, cfg.f("runs") / "jobs" / f"{j}.json"): f.unlink(missing_ok=True)
+        for f in (cfg.f("runs") / "busy" / j, cfg.f("runs") / "jobs" / f"{j}.json", pending_path(cfg, j)): f.unlink(missing_ok=True)
         hrun(h, "rm -f " + " ".join(qp(f"{rd}/{j}{x}") for x in (".wait", ".gwait", ".res")), timeout=60)
     return [f"no task {tid} on {hn} (it is gone): removed what janus kept for it ({', '.join(jids)}: busy record, job record, wait and reservation files)"]
 
 def cancel_job(cfg, ref, force=False):
     """Cancel job <host>:<task>: its files are saved here first (runs/<jid>.*; refused when that fails, unless force: nothing is
     removed before it is collected), then pueue kill and remove, then its container or scope is stopped by name."""
+    if re.fullmatch(r"request-[\w-]+", ref):
+        jid = ref[len("request-"):]; f = pending_path(cfg, jid)
+        try: request = json.loads(f.read_text())
+        except (OSError, ValueError): raise Err(f"no pending job request {ref}")
+        record = cfg.f("runs") / "jobs" / f"{jid}.json"
+        if record.is_file():
+            spec = json.loads(record.read_text())
+            raise Err(f"cancel the recorded task with janus cancel {spec['host']}:{spec['task']}")
+        if request["phase"] != "refused" and not force:
+            raise Err(f"confirm the submission outcome on {request['host']} first, then janus cancel {ref} --force clears the local request")
+        if cfg.run.dry: return [f"+ withdraw {ref}"]
+        f.unlink(missing_ok=True)
+        return [f"withdrew local placement request {ref}"]
     hn, _, tid = ref.partition(":")
     if hn not in cfg.hosts or not tid.isdigit(): raise Err("expected <host>:<task id>")
     h = cfg.hosts[hn]; t = task_status(h, tid)
@@ -702,19 +986,21 @@ def own_admitted_jobs(cfg, hs, n):
     return sorted(r, key=lambda x: x[3], reverse=True)
 
 def requeue_host(cfg, hs, units, n, spec):
-    """Another host where the job may run now (reachable, not thrashing, room by admission, meets the job's --needs), else n. A job pinned with --host stays on n."""
+    """Another host where the job may run now (reachable, not thrashing, room by admission, meets the job's --needs), else n. Host-only worktrees and historical pinned records stay on n."""
     if spec.get("pinned"): return n
-    needs = parse_needs(spec.get("needs")); fs = host_facts(cfg) if needs else {}
+    needs = job_needs(spec.get("needs"), spec.get("usb")); states = placement_states(cfg); fs = host_facts(cfg) if needs else {}
     for m, h in cfg.hosts.items():
         p = hs.get(m) or {}
-        if m == n or not p.get("ok") or not host_meets(cfg, m, fs.get(m), needs)[0]: continue
+        if not h.get("local") and (spec.get("local_tree_only") or ("root_destination" in spec and spec["root_destination"] != m)): continue
+        if m == n or states[m] in MARK_KINDS or not p.get("ok") or not host_meets(cfg, m, fs.get(m), needs)[0]: continue
+        if (p.get("pueue") or {}).get("tasks") is None or fallback_reason(cfg, m, p, bool(spec.get("unit"))): continue
         if h.get("shared") and (host_psi(p) or 0) > thrash_cfg(cfg, h)[0]: continue
         if host_cap(cfg, m, p, units)["free"] > 0 and not host_cap(cfg, m, p, units)["pause"]: return m
     return n
 
 def requeue(cfg, spec, to):
     """Queue a recorded job (.janus/runs/jobs/<jid>.json) again on host to; returns what janus run printed last (its new id)."""
-    args = argparse.Namespace(host=to, needs=spec.get("needs"), broad=spec.get("broad"), lane=spec.get("lane", "jobs"), unit=spec.get("unit"), wt=spec["wt"], subdir=spec.get("subdir"),
+    args = argparse.Namespace(host=to, substitute_for=spec.get("host") if to != spec.get("host") else None, local_tree_only=spec.get("local_tree_only"), root_destination=spec.get("root_destination", spec.get("host")), needs=spec.get("needs"), broad=spec.get("broad"), inputs=spec.get("inputs"), no_cache=spec.get("no_cache", False), lane=spec.get("lane", "jobs"), unit=spec.get("unit"), wt=spec["wt"], subdir=spec.get("subdir"),
                               usb=spec.get("usb", False), priority=spec.get("priority") or 0, no_wait=True, allow_unmerged=True, command=[spec["cmd"]], requeued=spec.get("requeued"))
     import io, contextlib
     buf = io.StringIO()
@@ -904,6 +1190,7 @@ def collect_job(cfg, ref):
     if jid and not h.get("local"):
         r = sh(["rsync", "-a", "-e", " ".join(SSH), f"{h['ssh']}:{runs_dir(cfg, h)}/{jid}.*", f"{local}/"], timeout=300)
         if r[0]: raise Err(f"copy from {hn} failed: {r[2].strip()[-120:]}")
+    if jid: retire_job(cfg, jid)
     if jid and (local / f"{jid}.log").exists(): sys.stdout.write((local / f"{jid}.log").read_text())
     try: rc = int((local / f"{jid}.rc").read_text().strip())
     except Exception: pass

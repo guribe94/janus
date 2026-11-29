@@ -1,8 +1,8 @@
 """janus watch: the watcher's one pass (launchd/systemd every few minutes): board sync and alerts, check as a writer, resume
 parked units whose jobs finished, thrash and tidy, cancel orphans, fill, and wake or restart the orchestrator. Each step is
 guarded (watch_step): one that fails is logged and counted, the others still run, and the next pass tries it again. The
-orchestrator is woken when the set of urgent observations CHANGES, never repeatedly for the same ones, except dispatch work
-(ready backlog that fits, ready items without a brief), which wakes it again after the cooldown while it waits."""
+orchestrator is woken when the set of urgent observations CHANGES, never repeatedly for the same ones, except for recurring
+findings such as dispatch or overdue reviews, which wake it again after the cooldown."""
 import argparse, os, threading, traceback
 from janus.actions.backlog import cmd_fill
 from janus.actions.jobs import cancel_job, orphan_jobs, tend_cap, tend_thrash
@@ -106,11 +106,14 @@ def watch_pass(cfg, log, pre=None):
             with cfg.unlocked(): d = "; ".join(cancel_job(cfg, r))   # the host's kill and file copy: not under the writer lock
             log(f"orphan {r} ({why}): {d}")
         except Err as e: log(f"orphan {r} ({why}): not cancelled: {e}")
-    # [fill] watcher = true (the owner's authorization): launch ready backlog units with briefs up to capacity, at most every
+    # [fill] watcher = true (the owner's authorization): launch eligible briefed work up to capacity, at most every
     # [fill] every_min (default 10) minutes, only when check found something that fits (idle-with-backlog)
     fc = cfg.c.get("fill", {})
     if fc.get("watcher") and any(k == "idle-with-backlog" for k, _ in F) and now() - cfg.mtime("last_fill") > fc.get("every_min", 10) * 60:
-        cfg.touch("last_fill"); step("fill", watch_fill, cfg, log, fc)   # a step: a fill that keeps failing is watcher:step:fill
+        cfg.touch("last_fill")
+        if step("fill", watch_fill, cfg, log, fc):
+            # This plan was taken up by fill. Other decisions from the check still need the orchestrator.
+            F = [f for f in F if f.key != "idle-with-backlog"]
     running = any(u.get("state") in ("working", "queued") for u in units)
     pane = cfg.f("pane").read_text().strip() if cfg.f("pane").exists() else ""
     pl = H("pane", "list")
@@ -145,7 +148,7 @@ def watch_pass(cfg, log, pre=None):
         # not changed for 20 min.
         if alive or not quiet:
             log(f"pane {pane or '-'} not found, but the registered session is {'still running' if alive else 'writing its transcript'}: nothing started"); return
-        if not (F or running): return
+        if not running and not any(f.urgent for f in F): return
         if not any(p.get("enabled") for p in cfg.prov.values()): log("orchestrator gone; no provider enabled"); return
         if now() - cfg.mtime("last_wake") < 600: return
         kind = (cfg.f("session_kind").read_text().strip() if cfg.f("session_kind").exists() else "") or cfg.c.get("orchestrator", {}).get("kind", "claude")
@@ -184,6 +187,7 @@ def watch_fill(cfg, log, fc):
         with contextlib.redirect_stdout(buf): rc = cmd_fill(cfg, argparse.Namespace(max=fc.get("max_per_pass")))
         if rc: raise Err(f"janus fill exited {rc}: a launch failed (" + " | ".join(l.strip() for l in buf.getvalue().splitlines() if "not launched" in l)[:200] + ")")
     finally: log("fill: " + " | ".join(l.strip() for l in buf.getvalue().splitlines())[:600])
+    return True
 
 def wake_on_change(cfg, log, pane, F):
     """Prompt the idle orchestrator when the set of urgent observations changed (a new one appeared), once per change; the same
@@ -193,8 +197,12 @@ def wake_on_change(cfg, log, pane, F):
     keys = sorted(f.key for f in F if f.urgent); seen = set(cfg.jget("woken.json").get("keys", []))
     new = [k for k in keys if k not in seen]; still = [f.key for f in F if f.urgent and f.recur and f.key in seen]
     due = bool(new or still) and now() - cfg.mtime("last_wake") > 600
-    if not cfg.run.dry: cfg.jput("woken.json", {"keys": keys if due or not new else sorted(seen & set(keys))})   # a held-back wake stays pending
+    delivered = seen.intersection(keys)
     if due:
-        cfg.touch("last_wake"); log(f"wake: new {new[:3]}" + (f", still {still[:3]}" if still else ""))
         why = ", ".join(x for x in ("changed: " + ", ".join(new[:3]) if new else "", "still waiting: " + ", ".join(still[:3]) if still else "") if x)
-        with cfg.unlocked(): herdr("agent", "prompt", pane, JANUS_MARK + wake(cfg, why))
+        with cfg.unlocked(): reply = herdr("agent", "prompt", pane, JANUS_MARK + wake(cfg, why))
+        if reply is None: log(f"wake not delivered: {why}")
+        else:
+            delivered.update(keys); cfg.touch("last_wake")
+            log(f"wake: new {new[:3]}" + (f", still {still[:3]}" if still else ""))
+    if not cfg.run.dry: cfg.jput("woken.json", {"keys": sorted(delivered)})

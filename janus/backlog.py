@@ -3,8 +3,9 @@
 Queries only: janus backlog and janus fill (actions/backlog.py) change things."""
 import datetime, re
 from pathlib import Path
+from urllib.parse import unquote
 from janus.beads import Beads
-from janus.context import Err, slug
+from janus.context import Err, now, slug
 from janus.probe import live_units
 from janus.units import verdict
 
@@ -31,25 +32,40 @@ def run_once(cfg, key, fn):
     if key not in r: r[key] = fn()
     return r[key]
 
+def ordinary_work(i):
+    """An ordinary project work bead, excluding Janus bookkeeping and imported checklist issues."""
+    labels = set(i.get("labels") or []); title = str(i.get("title", ""))
+    return not (labels & ({"unit", "instruction", "backlog", "intent"} | LOG_LABELS)
+                or str(i.get("external_ref") or "").startswith("backlog:")
+                or title.startswith(("unit:", "janus:", "instr:", "intent:")) or LOG_RX.match(title))
+
+def ready_issues(cfg):
+    rows = run_once(cfg, "ready", lambda: Beads(cfg).run("ready", "-n", "0"))
+    return rows.get("issues", []) if isinstance(rows, dict) else rows
+
 def ready_work(cfg):
-    """Ready work items in beads: not units (launched work), not janus's decision log (the `janus-log`/`orch-log` label, or a
-    `janus:`/`orch: decisions`/`log` title -- only those; a bead whose title or label merely contains log is real work,
-    finding 8), not owner instructions (audit H7), not intents (janus intent), and not work another actor does (label
-    actor:<owner|hardware|...>): only what an agent could be launched on (skill-fix52)."""
-    skip = {"unit", "instruction", "backlog", "intent"}   # backlog items have their own finding (idle with backlog)
-    out = []
-    for i in run_once(cfg, "ready", lambda: Beads(cfg).run("ready", "-n", "0")):   # bd ready shows 100 by default: the rest were never named
-        labels = set(i.get("labels") or []); title = str(i.get("title", ""))
-        if skip & labels or labels & LOG_LABELS or any(l.startswith("actor:") and l != "actor:agent" for l in labels): continue
-        if title.startswith(("unit:", "janus:", "instr:", "intent:")) or LOG_RX.match(title): continue
-        out.append(i)
-    return out
+    """Ordinary work bd lists ready for an agent in this project."""
+    return [i for i in ready_issues(cfg) if ordinary_work(i)
+            and not any(l.startswith("actor:") and l != "actor:agent" for l in i.get("labels") or [])]
+
+def work_issues(cfg):
+    """Backlog issues keyed by external ref, and ordinary open work keyed by actual bead ID.
+    Include dependency-blocked and owner work so their holds can still be reviewed or released."""
+    issues = dict(backlog_issues(cfg))
+    rows = run_once(cfg, "open-work", lambda: Beads(cfg).run("list", "--status", "open,in_progress", "-n", "0"))
+    for i in rows.get("issues", []) if isinstance(rows, dict) else rows:
+        if i.get("id") and i.get("status") in ("open", "in_progress") and ordinary_work(i):
+            issues[i["id"]] = i
+    return issues
+
+def work_item(ref):
+    return ref.removeprefix("backlog:")
 
 def backlog_cfg(cfg):
     b = dict(cfg.c.get("backlog", {})); b.setdefault("file", cfg.paths.get("checklist"))
     return b
 
-def backlog_items(cfg, actors=None):
+def backlog_items(cfg, actors=None, open_rows=None):
     """[(id, title, status, done, ready)] from the checklist ([backlog] file, default paths.checklist): markdown table rows (the
     header row names the columns: id_col '#', title_col 'item', status_col 'status') and '- [ ] item' / '- [x] item' lines.
     done: status starts with one of [backlog] done (default DONE). ready: not done, and the status starts with one of
@@ -62,9 +78,11 @@ def backlog_items(cfg, actors=None):
     dn = [x.upper() for x in b.get("done", ["DONE"])]; rd = [x.upper() for x in b.get("ready", [])]
     items, hdr, seen = [], None, set()
     def add(i, t, st):
-        if not t or i in seen: return
-        seen.add(i); d = any(st.upper().startswith(x) for x in dn)
-        items.append((i, t, st, d, not d and (not rd or any(st.upper().startswith(x) for x in rd))))
+        if not t: return
+        d = any(st.upper().startswith(x) for x in dn)
+        if open_rows is not None and not d: open_rows.setdefault(i, []).append(s)
+        if i in seen: return
+        seen.add(i); items.append((i, t, st, d, not d and (not rd or any(st.upper().startswith(x) for x in rd))))
     for l in text.splitlines():
         s = l.strip()
         if s.startswith("#"): hdr = None; continue
@@ -89,8 +107,8 @@ def item_actors(cfg, iss=None):
     c = {}; backlog_items(cfg, c); a = {norm_item(k): v for k, v in c.items()}
     try:
         for r, i in (backlog_issues(cfg) if iss is None else iss).items():
-            x = next((l[6:] for l in (i.get("labels") or []) if l.startswith("actor:")), None)
-            if x: a[norm_item(r[8:])] = x
+            actors = [l[6:] for l in (i.get("labels") or []) if l.startswith("actor:")]
+            if actors: a[norm_item(work_item(r))] = next((x for x in actors if x != "agent"), "agent")
     except Err: pass
     return a
 
@@ -105,17 +123,34 @@ def hold_drafts(cfg):
     """The drafts a HOLD: line can hold an item from (briefs/drafts/*.md, sorted): each holds the item norm_item(its stem)."""
     return sorted((cfg.p("briefs", "briefs") / "drafts").glob("*.md"))
 
-def item_holds(cfg, iss=None, src=None):
+HOLD_LABELS = ("hold:", "hold-by:", "hold-set:", "hold-review:")
+
+def hold_review(labels):
+    """(review time, set time, setter). A malformed or missing date requires review now."""
+    fields = dict(l.split(":", 1) for l in labels if l.startswith(HOLD_LABELS))
+    def at(label):
+        try:
+            value = int(fields[label])
+            datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
+            return value
+        except (KeyError, ValueError, OverflowError, OSError): return 0
+    return at("hold-review"), at("hold-set"), unquote(fields.get("hold-by", ""))
+
+def item_holds(cfg, iss=None, src=None, reviews=None):
     """{item id: reason} of the items held on purpose (rows 29/99: a deliberately parked item or draft kept idle-backlog:nobrief
     coming back, acked again and again). Held: the beads label hold:<reason> that `janus backlog set <id> hold=<reason>` sets
     (hold=off clears it and the drafts' HOLD: lines), or a `HOLD: <reason>` line in the head of its draft (briefs/drafts/<id>.md).
-    A held item is not idle backlog and is not filled: it neither counts nor nags until the hold is taken off; janus backlog list
-    shows it. Keys: norm_item. src: a dict, filled {item id: [where each hold is]} (the label wins the reason; every source is named)."""
+    A held item is not filled. The next review can wake the orchestrator without releasing the hold. Keys: norm_item. src: a dict, filled {item id: [where each hold is]} (the label wins the reason; every source is named)."""
     hs = {}; src = {} if src is None else src
     try:
-        for r, i in (backlog_issues(cfg) if iss is None else iss).items():
-            x = next((l[5:] for l in (i.get("labels") or []) if l.startswith("hold:")), None)
-            if x: hs[norm_item(r[8:])] = x; src.setdefault(norm_item(r[8:]), []).append(f"beads label hold:{x} on {i.get('id')}")
+        for r, i in (work_issues(cfg) if iss is None else iss).items():
+            labels = i.get("labels") or []; x = next((l[5:] for l in labels if l.startswith("hold:")), None)
+            if not x: continue
+            k = norm_item(work_item(r)); hs[k] = x
+            src.setdefault(k, []).append(f"beads label hold:{x} on {i.get('id')}")
+            if reviews is not None:
+                review = hold_review(labels)
+                if k not in reviews or review[0] > reviews[k][0]: reviews[k] = review
     except Err: pass
     try: drafts = hold_drafts(cfg)
     except OSError: drafts = []
@@ -125,6 +160,13 @@ def item_holds(cfg, iss=None, src=None):
         if m: hs.setdefault(norm_item(f.stem), m[0][1]); src.setdefault(norm_item(f.stem), []).append(f"HOLD: line in {f.name} (drafts)")
     return hs
 
+def has_future_hold(cfg, item):
+    """Whether an explicit review date still defers this item's next decision, including when a draft also holds it."""
+    def dates():
+        reviews = {}; item_holds(cfg, reviews=reviews); return reviews
+    review = run_once(cfg, "hold-dates", dates).get(norm_item(item))
+    return bool(review and review[0] > now())
+
 def backlog_issues(cfg):
     r = run_once(cfg, "backlog", lambda: Beads(cfg).run("list", "--label", "backlog", "--all", "-n", "0"))
     r = r.get("issues", r) if isinstance(r, dict) else r
@@ -133,7 +175,7 @@ def backlog_issues(cfg):
 def bead_items(iss):
     """{bead id (norm_item): item id (norm_item)} of the backlog issues, by their external ref backlog:<id> only: a unit recorded
     with the bead id (an older --item orch-7) names the same checklist item as one recorded with X1."""
-    return {norm_item(i.get("id")): norm_item(r[8:]) for r, i in (iss or {}).items() if i.get("id")}
+    return {norm_item(i.get("id")): norm_item(work_item(r)) for r, i in (iss or {}).items() if i.get("id")}
 
 def unit_items(cfg, units, iss=None):
     """Backlog item ids that open units cover: their --item, or an ITEM: <id> line in the head of their brief (the mark fill
@@ -216,16 +258,15 @@ def stranded_status(cfg, units, iss=None):
     return out
 
 def eligible_items(iss, ready_ids, cov, act, hold, blocked=None, held=None, covered=None):
-    """The one selection fill, check and the monitor share: [(priority, order, item id, title)] of the backlog issues (by their
-    external ref backlog:<id> only, never their title) that are open, labelled backlog-ready, of an agent, not held and not
-    covered by an open unit. ready_ids: the ids bd ready lists (no open blocker); an item it does not list is dependency-blocked
+    """[(priority, order, item id, title)] of agent work, including ordinary beads by ID and
+    imported checklist issues by external ref. Imported issues also need the backlog-ready label. ready_ids: the ids bd ready lists (no open blocker); an item it does not list is dependency-blocked
     (appended to blocked) and not eligible. None: membership unknown (not checked). held: the items left out only by their hold
     (open, backlog-ready, an agent's, not covered) are appended to it, so fill and status can say why they wait; covered: the
     items left out because an open unit covers them."""
     out = []
     for n, (r, i) in enumerate(iss.items()):
-        item = r[8:]; k = norm_item(item)
-        if i.get("status") not in ("open", "in_progress") or "backlog-ready" not in (i.get("labels") or []): continue
+        item = work_item(r); k = norm_item(item)
+        if i.get("status") not in ("open", "in_progress") or (r.startswith("backlog:") and "backlog-ready" not in (i.get("labels") or [])): continue
         if act.get(k, "agent") != "agent": continue
         if k in cov:
             if covered is not None: covered.append(item)
@@ -236,18 +277,17 @@ def eligible_items(iss, ready_ids, cov, act, hold, blocked=None, held=None, cove
         if ready_ids is not None and i.get("id") not in ready_ids:
             if blocked is not None: blocked.append(item)
             continue
-        out.append((int(i.get("priority", 2) if i.get("priority") is not None else 2), n, item, str(i.get("title", ""))[9:]))
+        out.append((int(i.get("priority", 2) if i.get("priority") is not None else 2), n, item, str(i.get("title", "")).removeprefix("backlog: ")))
     return out
 
 def backlog_ready_ids(cfg):
-    """The ids of the backlog issues bd ready lists (open, no open blocker: a dependency-blocked or deferred item is not there)."""
-    r = Beads(cfg).run("ready", "--label", "backlog", "-n", "0")
-    return {i.get("id") for i in (r.get("issues", r) if isinstance(r, dict) else r)}
+    """The ids of all issues bd ready lists (open, no open blocker: a dependency-blocked or deferred item is not there)."""
+    return {i.get("id") for i in ready_issues(cfg)}
 
 def item_eligible(cfg, item, units):
     """None when item is still eligible for an automatic launch now (eligible_items over beads read again: ready in bd ready,
     backlog-ready, of an agent, not held, not covered by units), else why not. Err when beads cannot be read (fail closed)."""
-    try: iss = backlog_issues(cfg); rdy = backlog_ready_ids(cfg)
+    try: iss = work_issues(cfg); rdy = backlog_ready_ids(cfg)
     except Err as e: raise Err(f"refused: beads cannot be read to recheck item {item} ({e}): not launched")
     blocked = []; ok = eligible_items(iss, rdy, covered_items(cfg, units, iss), item_actors(cfg, iss), item_holds(cfg, iss), blocked)
     if any(norm_item(x[2]) == norm_item(item) for x in ok): return None

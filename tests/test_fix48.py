@@ -115,7 +115,7 @@ class LaunchPlacementNeedsGit(unittest.TestCase):
     def choose(self, brief_text, rooms):
         d, cfg = project('\n[hosts.big]\nssh = "u@big"\nroot = "/r"\n'); b = d / ".janus/briefs/u.md"; b.write_text(brief_text)
         a = type("A", (), {"host": None, "test_host": None, "unit": "u", "kind": "feature"})()
-        hs = {n: {"name": n, "ok": True} for n in rooms}
+        hs = {n: {"name": n, "ok": True, "pueue": {"tasks": {}}} for n in rooms}
         with mock.patch.object(janus, "room", lambda cfg, n, p, units, *x: (rooms[n], "room")), \
              mock.patch.object(janus, "build_room", lambda *x: (True, "build room")), mock.patch.object(janus, "host_cap", lambda *x: {}):
             return janus.choose(cfg, a, b, cfg.models["m"], [], hs)
@@ -217,9 +217,9 @@ class TmuxAgents(unittest.TestCase):
     def test_a_prompt_is_never_sent_twice(self):
         """Catches: a prompt left unsent read as delivered; a retry pasting onto an earlier unsent paste, sending the text twice."""
         sent, cmds, r = self.submit([self.IDLE] + [self.HELD] * 5 + [self.BUSY])   # held: one more Enter, never a second paste
-        self.assertIsNone(r); self.assertEqual(len(sent), 1); self.assertEqual(sum(c.endswith("send-keys -t janus-u@t Enter") for c in cmds), 1)
-        sent, cmds, r = self.submit([self.HELD, self.BUSY])                         # an earlier unsent paste is cleared first
-        self.assertIsNone(r); self.assertTrue(cmds[1].endswith("send-keys -t janus-u@t C-u"), cmds)
+        self.assertIsNone(r); self.assertEqual(len(sent), 1); self.assertEqual(sum(c.endswith("send-keys -t '=janus-u@t:' Enter") for c in cmds), 1)
+        sent, cmds, r = self.submit([self.HELD])   # an opaque prior draft may belong to the operator
+        self.assertIsInstance(r, janus.Err); self.assertEqual(sent, []); self.assertFalse(any("C-u" in c for c in cmds))
         sent, cmds, r = self.submit([self.BUSY, self.QUEUED])                       # working: the prompt queues, and the queue shows it
         self.assertIsNone(r); self.assertFalse(any("C-u" in c or "Escape" in c for c in cmds), cmds)
         self.assertIsInstance(self.submit([self.BUSY] * 11)[2], janus.Err)         # working before: busy proves nothing about this prompt

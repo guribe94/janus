@@ -2,8 +2,8 @@
 (API run as a pueue task, herdr pane, remote tmux), and briefs whose paths must reach a remote agent."""
 import argparse, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
-from janus.actions.jobs import agent_res, ensure_lanes, foreign_excludes, host_meets, in_container, job_script, parse_needs, runs_dir, task_rc, task_status, write_cap
-from janus.backlog import backlog_issues, holding_units, item_eligible, norm_item, unit_items
+from janus.actions.jobs import agent_res, ensure_lanes, fallback_reason, foreign_excludes, host_meets, in_container, job_script, parse_needs, runs_dir, task_rc, task_status, write_cap
+from janus.backlog import holding_units, item_eligible, norm_item, unit_items, work_issues
 from janus.beads import Beads, UNIT_V
 from janus.board import board, board_dir, board_path, board_script, board_shipped
 from janus.branch import landing_branch
@@ -11,12 +11,12 @@ from janus.budgets import budget_for, budget_note, finish_refusal, transcript_co
 from janus import lane
 from janus.cap import FACTS, build_room, cap_call, cap_nums, capv, host_cap, record_history, tree_rss_mb
 from janus.context import EXCL, Err, LockLost, JANUS_SELF, SSH, X, atomic_write, clean_env, findkey, hrun, now, pq, qp, say, sh, ts
-from janus.ledger import ledger_done, model_ok, model_tool, read_secret, reserve_budget, run_cost
+from janus.ledger import committed, ledger_done, model_ok, model_tool, read_secret, reserve_budget, reserved, run_cost
 from janus.memory import agent_memory, agent_memory_path, memory_text
 from janus.platform import herdr, herdr_text
 from janus.project import project_id, tag, tmux_name
 from janus.rigor import DEFAULT, R, agent_text, check_level, level_of
-from janus.probe import probe_all, pueue, room
+from janus.probe import MARKS, mark_of, probe_all, pueue, room
 from janus.templates import CLEAN_PUEUE
 from janus.transcripts import transcript_of
 from janus.switch import hooks_json
@@ -303,24 +303,27 @@ def report_block(report=None, level=DEFAULT):
     return (agent_text(level) + " Builds and tests are submitted as this header says, never run directly. "
             f"Also write `report.json` beside {report or 'REPORT.md'} (verdict, files_changed, jobs with exit codes, left): janus reads it first.\n")
 
-def brief_header(cfg, hn, h, name, rcwd, local, build=None, report=None, brief_text=None, pred=None, repo=None, level=DEFAULT):
+def brief_header(cfg, hn, h, name, rcwd, local, build=None, report=None, brief_text=None, pred=None, repo=None, level=DEFAULT, implicit_project_root=False):
     """The header every unit's brief gets: the absolute report path once, prominently (the one thing janus reads; a runtime that
     wrote it elsewhere lost its report), where it runs and how it submits builds and tests (detached, then WAITING), its report,
     the test rule, then the project memory and the shared-knowledge pointers (swarm_header)."""
     rep = report or "REPORT.md"
     head = (f"<!-- janus: unit {name} runs on {hn} -->\n"
+            f"**Assigned hosts:** agent on `{hn}`, builds and tests on `{build or hn}`. Use this assignment and the job command below if the original brief names a different host.\n"
             f"**Report:** `{rep}` is the only report janus reads. Line 1 `VERDICT: PENDING`; update it at checkpoints; "
             f"end with `VERDICT: DONE`, `VERDICT: BLOCKED` or `VERDICT: FAILED` and the real exit codes. Keep your plan in it as a checklist "
             f"(`- [ ] step`, ticked `- [x]` as each step is done): the monitor shows it as your progress.\n")
     if local:
         b = build or hn
+        scope = "JANUS_LOCAL_TREE_ONLY=1 " if implicit_project_root else ""
+        _, _, words = placement_inputs(cfg, name, brief_text or "")
         # a local agent was told nothing about git: it ended DONE with its work uncommitted, and janus land refuses such a tree
         git = (f"**Git (janus):** `{rcwd}` is a git checkout: commit your work on its current branch before you report DONE. `janus land {name}` "
                f"merges the landing branch, squashes and publishes (it refuses a tree with uncommitted changes); you do not push or merge to "
                f"the landing branch yourself.\n" if (Path(str(rcwd)) / ".git").exists() else "")
         return (head + git + "Do not run builds, tests or other heavy commands directly (add `--usb` to `janus run` for a command that uses "
                 "the host's USB devices: such jobs run one at a time).\n" + PARK_RULE.format(
-            submit=f"janus run --detach --host {shlex.quote(b)} --wt {shlex.quote(str(rcwd))} -- '<command>'", report=rep)
+            submit=f"{scope}janus run --detach --host {shlex.quote(b)} --needs {shlex.quote(words or 'none')} --wt {shlex.quote(str(rcwd))} -- '<command>'", report=rep)
             + report_block(report, level) + swarm_header(cfg, hn, h, name, rcwd, True, brief_text, pred))
     lane = qp(f"{h['root']}/run/{name}.lane")
     git = (f"**Git (janus):** `{rcwd}` is a git checkout on branch `{repo['branch']}`, cut from `{repo['landing']}` at {repo['base'][:9]}; commit your work "
@@ -335,67 +338,120 @@ def brief_header(cfg, hn, h, name, rcwd, local, build=None, report=None, brief_t
             f"Do not run builds, tests or other heavy commands directly.\n" + PARK_RULE.format(submit=f"{lane} --detach '<command>'", report=rep)
             + report_block(report, level) + swarm_header(cfg, hn, h, name, rcwd, False, brief_text, pred))
 
-def place(cfg, a, brief, mc, units, hs):
-    """Host for the agent: --host; else where its builds and tests run (--test-host, a 'TEST-HOST: <h>' line in the brief, the
-    first matching [placement] rule of janus.toml (regex over unit name and brief text = host), or the worktree's sticky host in
-    out/linux-host/<unit>), when the model may run there; else the allowed host with the most measured room. No host named: a
-    'HOST-NEEDS: <needs>' line in the brief, or a [placement] value that names no host, is what the work needs (as janus run
-    --needs: pnpm, linux, device=usb), and the allowed hosts whose discovered profile has it are preferred."""
-    allowed = [n for n in cfg.hosts if n in mc.get("hosts", list(cfg.hosts))]
-    if a.host: return [a.host], "--host", (a.test_host if a.test_host in cfg.hosts else None)   # (hosts, why, build host): review-fixes8 #1
-    txt = brief.read_text() if brief.is_file() else ""
-    want = a.test_host
+def placement_inputs(cfg, name, text):
+    """Build host preference, its source, and mandatory build requirements. A named preference never cancels HOST-NEEDS."""
+    pref = re.search(r"^TEST-HOST:[ \t]*(\S+)", text, re.M)
+    want, source = (pref.group(1).rstrip(".,;"), "TEST-HOST") if pref else (None, "")
+    req = re.search(r"^HOST-NEEDS:[ \t]*(.+)$", text, re.M)
+    words = req.group(1).strip() if req else None
+    for rx, value in cfg.c.get("placement", {}).items():
+        if not re.search(rx, name + "\n" + text): continue
+        if value in cfg.hosts:
+            if not want: want, source = value, "[placement]"
+        elif not words: words = value
+        break
     if not want:
-        m = re.search(r"^TEST-HOST:\s*(\S+)", txt, re.M); want = m.group(1) if m else None
-    m = re.search(r"^HOST-NEEDS:\s*(.+)", txt, re.M); words = m.group(1).strip() if m else None
-    if not want:
-        for rx, hn in cfg.c.get("placement", {}).items():
-            if not re.search(rx, a.unit + "\n" + txt): continue
-            if hn in cfg.hosts: want = hn
-            else: words = words or hn   # a value that names no host: what the work needs
-            break
-    if not want:
-        st = cfg.p("out", "out") / "linux-host" / a.unit
-        want = st.read_text().strip() if st.is_file() else None
-    if want and want in allowed: return [want], f"tests run on {want}", want
-    if want and want not in cfg.hosts: want = None
-    note = "tests run on " + want + ", but " + a.unit + "'s model is not allowed there; " if want else ""
-    if words:   # the cached profiles only (no discovery here); none has it: every allowed host stays a candidate, and the launch says so
-        fs = cfg.jget(FACTS); need = parse_needs([words]); miss = {n: host_meets(cfg, n, fs.get(n), need) for n in allowed}
-        fit = [n for n in allowed if miss[n][0]]
-        if fit: return fit, f"{note}needs {words} ({', '.join(fit)}); most room", want
-        note += f"needs {words}, but no allowed host's profile has it ({'; '.join(f'{n}: {w}' for n, (_, w) in miss.items())}: janus hosts --refresh); "
-    return allowed, note + "most room", want
+        sticky = cfg.p("out", "out") / "linux-host" / name
+        if sticky.is_file(): want, source = sticky.read_text().strip(), "sticky host"
+    return want, source, words
 
-def choose(cfg, a, brief, mc, units, hs):
-    """(agent host, build host, why) for a new unit, or Err saying why not and when to expect room. The agent host has room for
-    one more agent by reservations (room); the build host (where its builds and tests run: placement, else the agent host) has
-    a free build reservation or a bounded queue position (build_room, janus-fixes8 item 3)."""
-    if a.host and a.host not in cfg.hosts: raise Err(f"unknown host {a.host}")
-    hosts, why_place, want = place(cfg, a, brief, mc, units, hs)
-    best, bn, notes = None, (False, 0), []; git = needs_git(brief); facts = cfg.jget(FACTS) if git else {}
-    # row 248: a host has git when it is the coordinator or its discovered facts list it (the cache only: no discovery here)
-    has_git = lambda n: bool(cfg.hosts[n].get("local") or "git" in (facts.get(n) or {}).get("features", []))
-    for n in hosts:
-        r, why = room(cfg, n, hs[n], units, a.kind == "cleanup")
-        if r < 1: notes.append(f"{n}: {why}"); continue
-        b = want or n
-        if not hs.get(b, {}).get("ok"): notes.append(f"{n}: build host {b} unreachable"); continue
-        ok, bw = build_room(cfg, b, host_cap(cfg, b, hs[b], units), a.kind)
-        if not ok: notes.append(bw); continue
-        k = (bool(git and has_git(n)), r)   # row 236: a brief that needs git goes to a host with git first; among those, the most room
-        if k > bn: best, bn = (n, b, f"{why_place}; {bw}"), k
-    if not best: raise Err("refused, no room (" + "; ".join(dict.fromkeys(notes)) + ")")
-    if git and not has_git(best[0]):
-        loc = next((n for n, h in cfg.hosts.items() if h.get("local")), "<host>")
-        best = (*best[:2], best[2] + f"; WARNING: the brief's DONE-WHEN names '{git}' and the agent's copy on {best[0]} has no git (it cannot "
-                f"commit, push or run a landing gate there): place it with --host {loc}, or plan to collect and land its patch yourself")
-    return best
 
-def needs_git(brief):
+class PlacementError(Err):
+    """No feasible agent/build pair. Dispatch findings retain the preferences and rejection reasons."""
+    def __init__(self, preferences, reasons, waiting_capacity=False):
+        self.waiting_capacity = waiting_capacity
+        self.preferences = preferences
+        self.reasons = list(dict.fromkeys(reasons))
+        prefs = ", ".join(f"preferred {role} {host}" for role, host in preferences.items() if host)
+        super().__init__("refused, no feasible placement" + (f" ({prefs})" if prefs else "") + ": " +
+                         ("; ".join(self.reasons) or "no hosts configured"))
+
+
+def choose(cfg, a, brief, mc, units, hs, *, exclude=None, feasibility=None, brief_text=None, split_build=True):
+    """Choose a live agent and build lane. Only a coordinator agent can dispatch to a separate build host.
+    exclude holds plan limits per agent host. feasibility checks the highest-ranked agent's tree and brief before effects."""
+    if brief_text is None: brief_text = brief.read_text() if brief.is_file() else ""
+    want, source, words = placement_inputs(cfg, a.unit, brief_text)
+    if a.test_host: want, source = a.test_host, "--test-host"
+    required_host = source in ("TEST-HOST", "--test-host")
+    prefs = {"agent": a.host, "build": want}
+    notes = [f"{n}: unknown host" for n in prefs.values() if n and n not in cfg.hosts]
+    cached = cfg.jget(FACTS); fs = {n: (hs.get(n) or {}).get("facts", cached.get(n)) for n in cfg.hosts}
+    marks = cfg.jget(MARKS); outages = cfg.jget("hosts.json"); git = needs_git(brief_text)
+    need = parse_needs([words]) if words else {}
+    allowed = mc.get("hosts", list(cfg.hosts))
+    agents, builds = {}, {}
+    live_agents, capable_builds = set(), set()
+    for n in cfg.hosts:
+        p = hs.get(n) or {}
+        mark = mark_of(marks, n)
+        if mark: notes.append(f"{n}: marked {mark}"); continue
+        outage = outages.get(n)
+        if not p.get("ok") or (isinstance(outage, (float, int)) and outage >= p.get("observed_at", 0)):
+            notes.append(f"{n}: unreachable or unknown"); continue
+        queue = p.get("pueue")
+        if not isinstance(queue, dict) or not isinstance(queue.get("tasks"), dict): notes.append(f"{n}: queue status unknown"); continue
+        if n in allowed: live_agents.add(n)
+        if n not in allowed: notes.append(f"{n}: model not allowed on this agent host")
+        elif n in (exclude or {}): notes.append(f"{n}: {exclude[n]}")
+        else:
+            slots, reason = room(cfg, n, p, units, a.kind == "cleanup")
+            if slots > 0: agents[n] = slots
+            else: notes.append(f"{n}: no agent room ({reason})")
+        ok, reason = host_meets(cfg, n, fs.get(n), need)
+        if not ok:
+            notes.append(f"{n}: requires {words} ({reason})")
+            if required_host and n == want: raise PlacementError(prefs, notes)
+            continue
+        if n != want:
+            reason = fallback_reason(cfg, n, p, bool(want))
+            if reason: notes.append(f"{n}: {reason}"); continue
+        capable_builds.add(n)
+        ok, reason = build_room(cfg, n, host_cap(cfg, n, p, units), a.kind)
+        if ok: builds[n] = reason
+        else: notes.append(reason)
+
+    assigned_live = required_host and want in capable_builds
+    if assigned_live:
+        capable_builds = {want}
+        builds = {n: info for n, info in builds.items() if n == want}
+    has_git = lambda n: cfg.hosts[n].get("local") or "git" in (fs.get(n) or {}).get("features", [])
+    def possible(n, b):
+        return n == b or (split_build and cfg.hosts[n].get("local"))
+    if not split_build and any(n != b and cfg.hosts[n].get("local") for n in live_agents for b in capable_builds):
+        notes.append("a remote build needs an explicit worktree; the project root was selected by default")
+    pairs = [(n, b) for n in agents for b in builds if possible(n, b)]
+    # Preserve both named assignments when feasible, then co-locate when capacity and capabilities permit.
+    pairs.sort(key=lambda pair: (pair[0] == a.host, pair[1] == want, pair[0] == want, bool(git and has_git(pair[0])),
+                                 agents[pair[0]], pair[0] == pair[1]), reverse=True)
+    refused = set()
+    for n, b in pairs:
+        if n in refused: continue
+        if feasibility:
+            try: reason = feasibility(n)
+            except LockLost: raise
+            except (Err, OSError) as e: reason = str(e)
+            if reason:
+                notes.append(f"{n}: {reason}"); refused.add(n); continue
+        why = [f"{source} {want}: builds on {b}"] if want else []
+        if a.host: why.append(f"--host {a.host}: agent on {n}")
+        if words: why.append(f"{b} meets {words}")
+        why.append(builds[b])
+        if (want and want != b) or (a.host and a.host != n) or (want and want != n and not a.host):
+            why.append(f"selected agent {n}, builds on {b}" + ("; " + "; ".join(dict.fromkeys(notes)) if notes else ""))
+        if git and not has_git(n):
+            loc = next((h for h in cfg.hosts if cfg.hosts[h].get("local")), "<host>")
+            why.append(f"WARNING: the brief's DONE-WHEN names '{git}' but git is unconfirmed on {n}: place it with --host {loc}, or collect and land its patch")
+        return n, b, "; ".join(why)
+    if agents and builds and not pairs: notes.append("remote agents require a build lane on their own host")
+    waiting_capacity = (not any(prefs.values()) or (assigned_live and want not in builds)) and not refused and any(
+        possible(n, b) for n in live_agents for b in capable_builds)
+    raise PlacementError(prefs, notes, waiting_capacity)
+
+def needs_git(text):
     """What a brief's DONE-WHEN asks that needs the repository on the agent's host (a push, a landing gate), or None. A unit on
     another host works in a copy without git (row 236: such a unit found out at turn 1 and asked)."""
-    m = re.search(r"DONE[- ]WHEN.*", brief.read_text() if brief.is_file() else "", re.S)
+    m = re.search(r"DONE[- ]WHEN.*", text, re.S)
     k = re.search(r"\bpush\w*|\blanding gate", m.group(0), re.I) if m else None
     return k.group(0).lower() if k else None
 
@@ -496,13 +552,16 @@ def start_tmux(cfg, h, tm, inner):
     pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '; q = shlex.quote(tm)
     # 200x50, not tmux's 80x24: Claude Code's trust dialog refuses a short window ("first make the window taller")
     rc, o, er = X(cfg, h, pre + f"tmux new -d -s {q} -x 200 -y 50 {shlex.quote(inner)} && tmux display -p -t {q} '#{{pane_pid}}'")
+    if rc in (124, 255): raise StartUnconfirmed(f"{tm}: tmux start outcome unknown")
     if rc: raise Err("tmux start failed: " + er.strip()[:100])
     pid = int(o.strip() or 0)
     if cfg.run.dry: return pid
     def read():
         r = hrun(h, pre + f"tmux capture-pane -p -t {q}"); return r[1] if r[0] == 0 else None
     d = past_dialogs(read, lambda *k: hrun(h, pre + f"tmux send-keys -t {q} " + " ".join(k)))
-    if hrun(h, pre + f"tmux has-session -t {q}")[0] or not pid: raise Err(f"the agent's tmux session {tm} ended at once; nothing is running")
+    rc = hrun(h, pre + f"tmux has-session -t {q}")[0]
+    if rc in (124, 255): raise StartUnconfirmed(f"{tm}: tmux startup could not be confirmed")
+    if rc or not pid: raise Err(f"the agent's tmux session {tm} ended at once; nothing is running")
     if d: raise Err(f"{tm}: {d}")
     return pid
 
@@ -529,33 +588,46 @@ def sent_lines(screen, first):
     L = screen.splitlines(); rules = [i for i, l in enumerate(L) if RULE(l)]
     return sum(l.strip().startswith(first) for l in L[:rules[-2]]) if len(rules) > 1 else 0   # no box drawn: no proof
 
+class StartUnconfirmed(Err):
+    """An agent start may have reached its host; preserve its work and reservation."""
+
+
+class PromptUnconfirmed(Err):
+    """Input was attempted and the agent's acceptance could not be verified."""
+
+
 def tmux_submit(cfg, h, tm, text):
     """Submit text as one prompt to the agent in tmux session tm on host h, and confirm it was taken. The text is pasted from a
     tmux buffer: `send-keys -l` refuses a command over about 16 KB ("command too long"), and a resume carries the project memory,
     so every interactive resume was lost while janus logged it as sent. A prompt pasted while the agent works is queued until its
     turn ends. Taken (read on its screen and scrollback, Claude Code 2.1.328): the prompt's first line stands in the history once more
     than before (`❯ <line>`, sent or queued; a short turn can be over within a second), or an agent idle before it now works.
-    A draft already in the box (an earlier prompt never sent) is cleared first (C-u; Escape would interrupt a working agent),
-    so the prompt never goes twice. A box that still holds the prompt gets one more Enter. Err when it is not taken."""
-    pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '; q = shlex.quote(tm); b = shlex.quote(f"janus-{tm}")
+    An existing draft is preserved. After the paste, its own draft gets one more Enter.
+    A caller which cannot confirm acceptance must preserve the attempt before retrying."""
+    pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '; q = tmux_target(tm); b = shlex.quote(f"janus-{tm}")
     read = lambda: hrun(h, pre + f"tmux capture-pane -p -S -500 -t {q}")   # with scrollback: the line may scroll off the screen
     first = "❯ " + text.strip().splitlines()[0].strip()[:60]
     if not cfg.run.dry:
         rc, scr, er = read()
         if rc: raise Err(f"{tm}: its screen cannot be read: {er.strip()[:120]}")
         n0, b0 = sent_lines(scr, first), busy(scr)
-        if input_box(scr) and not (b0 and "queued messages" in input_box(scr)): hrun(h, pre + f"tmux send-keys -t {q} C-u")
+        box = input_box(scr)
+        if box and not (b0 and "queued messages" in box):
+            raise Err(f"{tm}: an existing draft is in the input box. Inspect it before resuming.")
     rc, o, er = X(cfg, h, pre + f"tmux load-buffer -b {b} - && tmux paste-buffer -p -d -b {b} -t {q} && tmux send-keys -t {q} Enter", inp=text)
-    if rc: raise Err(f"{tm}: the prompt was not delivered: {(er or o).strip()[:120]}")
+    if rc: raise PromptUnconfirmed(f"{tm}: prompt delivery could not be verified (exit {rc})")
     if cfg.run.dry: return
     box = None
     for i in range(10):
         time.sleep(1); rc, scr, er = read()
-        if rc: raise Err(f"{tm}: its screen cannot be read after the prompt: {er.strip()[:120]}")
-        if sent_lines(scr, first) > n0 or (busy(scr) and not b0): return
+        if rc: raise PromptUnconfirmed(f"{tm}: its screen cannot be read after the prompt (exit {rc})")
         box = input_box(scr)
-        if i == 4 and box: hrun(h, pre + f"tmux send-keys -t {q} Enter")
-    raise Err(f"{tm}: the prompt was not taken; its input box holds: {(box or '(nothing)')[:120]}")
+        history = sent_lines(scr, first) > n0
+        if box == "" and (history or (busy(scr) and not b0)): return
+        if history and box and "queued messages" in box: return
+        our_draft = box and (box.startswith("[Pasted text") or box.startswith(first[2:]))
+        if i == 4 and our_draft and not history: hrun(h, pre + f"tmux send-keys -t {q} Enter")
+    raise PromptUnconfirmed(f"{tm}: prompt acceptance unconfirmed. Inspect its input box and transcript before retrying.")
 
 def per_turn(mc):
     """A client janus runs once per turn in tmux (opencode run: it exits when its turn ends). Its message goes on its command line,
@@ -602,12 +674,14 @@ def start_turn(cfg, h, tm, inner, text, msgf):
         if rc: raise Err(f"the message for {tm} was not written: {(e or o).strip()[:120]}")
     rc, o, er = X(cfg, h, pre + f"{{ tmux has-session -t {tmux_target(tm, False)} 2>/dev/null || tmux new -d -s {shlex.quote(tm)} -x 200 -y 50; }} && tmux set-option -w -t {q} remain-on-exit on"
                   f" && tmux respawn-pane -k -t {q} {shlex.quote(inner)} && tmux display -p -t {q} '#{{pane_pid}}'")
+    if rc in (124, 255): raise StartUnconfirmed(f"{tm}: tmux start outcome unknown")
     if rc: raise Err("tmux start failed: " + (er or o).strip()[:100])
     pid = int((o.strip().splitlines() or ["0"])[-1] or 0)
     if cfg.run.dry: return pid
     time.sleep(2)
     rc, o, _ = hrun(h, pre + f"tmux display -p -t {q} '#{{pane_dead}} #{{pane_dead_status}}'")
     dead, _, st = o.strip().partition(" ")
+    if rc in (124, 255): raise StartUnconfirmed(f"{tm}: tmux startup could not be confirmed")
     if rc or not pid: raise Err(f"the agent's tmux session {tm} ended at once; nothing is running")
     if dead == "1" and st not in ("", "0"):
         scr = hrun(h, pre + f"tmux capture-pane -p -t {q}")[1].strip()
@@ -659,7 +733,7 @@ def settle_launch(bd, u, snap):
     """The unit's record as it is now (the lock was let go during the launch's remote part) with what the launch set on it since
     it was recorded starting: another command's change to it is kept, never written over."""
     cur = next((x for x in bd.units() if x["id"] == u["id"]), None)
-    if cur is None: raise Err(f"{u['name']}: its record was closed while it started; nothing recorded (stop its agent: janus cancel {u['name']})")
+    if cur is None: raise Err(f"{u['name']}: its record was closed while it started; inspect its runtime on {u['host']} before retrying")
     return {**cur, **{k: v for k, v in u.items() if snap.get(k) != v}}
 
 def release_unqueued(cfg, mc, u):
@@ -671,49 +745,162 @@ def already_launched(cfg, prev):
     from janus.actions.backlog import relaunch_cmd
     return f"{prev['name']} already launched on {prev.get('host')} (an open unit); to start it again: {relaunch_cmd(cfg, prev)}"
 
+def shared_tree_refusal(a, local, cwd, shared):
+    if shared and not (local and a.kind in ("review", "audit")):
+        return f"refused: {cwd} is the cwd of open unit(s) {', '.join(shared)}; give the unit its own worktree (H9)"
+
+
+def unit_preflight(cfg, a, text, cwd, no_tree, shared, n):
+    """Validate a candidate before any reservation, record or copy. Keep the checked remote brief for the chosen host."""
+    h = cfg.hosts[n]
+    reason = shared_tree_refusal(a, h.get("local"), cwd, shared)
+    if reason: raise Err(reason)
+    if h.get("local"): return text, [], []
+    if not h.get("root"): raise Err(f"{n} has no remote root configured")
+    plan = brief_plan(cfg, h, a.unit, cwd, text)
+    if no_tree:
+        raise Err(f"refused: {a.unit} would run on {n} in a copy of the whole project root {cwd}; "
+                  "launch with --new-worktree <repo> or --cwd <its worktree>")
+    return plan
+
+
+MANUAL_PLACEMENTS = "pending-launch-placement.json"
+
+def remember_placement(cfg, name, request):
+    """Remember only the inputs needed to re-evaluate a refused manual launch. A completed launch removes its request."""
+    if cfg.run.dry or cfg.run.ro: return
+    pending = cfg.jget(MANUAL_PLACEMENTS)
+    if request is None:
+        if name not in pending: return
+        del pending[name]
+    else: pending[name] = request
+    cfg.jput(MANUAL_PLACEMENTS, pending)
+
+
+def manual_placement_findings(cfg, hs, units):
+    """A refused request remains actionable until its unit launches or its brief is withdrawn."""
+    out = []
+    for name, req in cfg.jget(MANUAL_PLACEMENTS).items():
+        a = argparse.Namespace(unit=name, **req); brief = Path(a.brief)
+        if not brief.is_file() or any(u["name"] == name for u in units):
+            remember_placement(cfg, name, None); continue
+        item = a.item
+        try:
+            txt = brief.read_text()
+            if not item:
+                match = re.search(r"^ITEM:[ \t]*(\S+)", txt, re.M)
+                item = match.group(1) if match else None
+            model = a.model or brief_model(cfg, brief) or pick_model(cfg, a.tier, a.kind)
+            ok, why = model_ok(cfg, model)
+            if not ok: raise Err(f"model {model}: {why}")
+            mc = cfg.models[model]
+            if mc.get("kind") == "api":
+                budget = a.budget if a.budget is not None else budget_for(cfg, mc, a.kind, a.tier)[0]
+                why = finish_refusal(cfg, mc, name, budget, units, but=[a.resume_of] if a.resume_of else [])
+                if why: raise Err(why)
+                pv = cfg.prov[mc["provider"]]
+                if "cap_usd" in pv and committed(cfg, pv) + reserved(cfg, budget) > pv["cap_usd"]: raise Err("provider budget exhausted")
+            cwd, no_tree = launch_cwd(cfg, a, name)
+            shared, _ = cwd_taken(cfg, units, cwd, name, a.resume_of, a.share_with)
+            def preflight(n):
+                unit_preflight(cfg, a, txt, cwd, no_tree, shared, n)
+            with cfg.unlocked():
+                hn, build, why = choose(cfg, a, brief, mc, units, hs, feasibility=preflight, brief_text=txt, split_build=not no_tree)
+            msg = f"can now use {hn} for its agent and {build} for builds; retry the original launch"
+        except LockLost: raise
+        except (Err, OSError, UnicodeError) as e: msg = f"cannot be placed: {e}"
+        # The remote path check may release the writer lock while another launch clears or replaces this request.
+        if req == cfg.jget(MANUAL_PLACEMENTS).get(name):
+            out.append((f"placement:unit:{name}", f"manual launch {name}" + (f" [{item}]" if item else "") + f" ({brief}) {msg}"))
+    return out
+
+def launch_claim(cfg, a, brief, bd):
+    """Read the live claim under the writer lock after each unlocked host operation."""
+    name = a.unit; units = bd.units()
+    prev = next((u for u in units if u["name"] == name), None)
+    if prev: raise Err(already_launched(cfg, prev))
+    if getattr(a, "auto", False) and a.item:   # fill: the item may have been launched meanwhile (a manual launch while the hosts answered)
+        from janus.actions.backlog import auto_name_spent
+        try: iss = work_issues(cfg)
+        except Err as e: raise Err(f"refused: beads cannot be read to recheck item {a.item} ({e}): not launched")
+        if auto_name_spent(cfg, name): raise Err(f"refused: unit name {name} is already spent: not launched again")
+        linked = unit_items(cfg, [{"brief": str(brief)}], iss)
+        if norm_item(a.item) not in linked and (linked or not getattr(a, "relaunch_of", None)):
+            raise Err(f"refused: brief {brief} no longer links to ITEM {a.item}: not launched")
+        cov = [u["name"] for u in holding_units(cfg, units) if norm_item(a.item) in unit_items(cfg, [u], iss)]   # read under the writer lock, which is held until the record below; a stranded host's unit covers it only when finished or relaunched
+        if cov: raise Err(f"refused: item {a.item} is covered by open unit(s) {', '.join(cov)} now (launched while fill planned): not launched twice")
+        why = item_eligible(cfg, a.item, units)   # and still ready, an agent's and not held, in beads now: an error refuses (fail closed)
+        if why: raise Err(f"refused: item {a.item} is no longer eligible ({why}): not launched")
+    return units
+
+
+def unit_name_error(name, brief):
+    if len(name) > 32:
+        return f"brief {Path(brief).name}: unit name {name!r} has {len(name)} characters (limit 32)"
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+        return f"brief {Path(brief).name}: unit name {name!r} must match [a-z][a-z0-9_-]{{0,31}}"
+
+
 def cmd_launch(cfg, a):
+    if cfg.run.dry: cfg.run.ro = True
     name = a.unit
-    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name): raise Err("unit must match [a-z][a-z0-9_-]{0,31}")
+    bad = unit_name_error(name, getattr(a, "brief", None) or f"{name}.md")
+    if bad: raise Err(bad)
     bd = Beads(cfg); units = bd.units(); prev = next((u for u in units if u["name"] == name), None)
     if prev: raise Err(already_launched(cfg, prev) + (f"; a review takes a name of its own: janus launch <name> --kind review --of {name}" if a.kind == "review" else ""))   # a review under an open unit's name made a second row for it (2026-11-24)
     brief = Path(a.brief) if a.brief else cfg.p("briefs", "briefs") / f"{name}.md"
     if not brief.is_file(): raise Err(f"brief {brief} not found")
-    of = next((u for u in units if u["name"] == (a.of or name)), None)
+    original = brief.read_text()
+    requested_model = a.model
     if not a.model: a.model = brief_model(cfg, brief)   # the brief's MODEL: line, checked like --model below
     if a.model:   # an explicit model passes the same enabled and budget checks as a routed one (M1)
         if a.model not in cfg.models: raise Err(f"unknown model {a.model}")
         ok, w = model_ok(cfg, a.model)
         if not ok: raise Err(f"model {a.model}: {w}")
     route_note = []
-    mname = a.model or pick_model(cfg, a.tier, a.kind, a.host, note=route_note)
+    mname = a.model or pick_model(cfg, a.tier, a.kind, note=route_note)
     for n_ in route_note: say(f"note: {n_}")
     mc = cfg.models[mname]
     hs = getattr(a, "probes", None)
-    if not hs:
-        with cfg.unlocked(): hs = probe_all(cfg)   # the hosts' answers: not under the writer lock; the units are read again after it (another launch may have taken the name or the room)
-        units = bd.units(); prev = next((u for u in units if u["name"] == name), None); of = next((u for u in units if u["name"] == (a.of or name)), None)
-        if prev: raise Err(already_launched(cfg, prev))
-    if getattr(a, "auto", False) and a.item:   # fill: the item may have been launched meanwhile (a manual launch while the hosts answered)
-        try: iss = backlog_issues(cfg)
-        except Err as e: raise Err(f"refused: beads cannot be read to recheck item {a.item} ({e}): not launched")
-        cov = [u["name"] for u in holding_units(cfg, units) if norm_item(a.item) in unit_items(cfg, [u], iss)]   # read under the writer lock, which is held until the record below; a stranded host's unit covers it only when finished or relaunched
-        if cov: raise Err(f"refused: item {a.item} is covered by open unit(s) {', '.join(cov)} now (launched while fill planned): not launched twice")
-        why = item_eligible(cfg, a.item, units)   # and still ready, an agent's and not held, in beads now: an error refuses (fail closed)
-        if why: raise Err(f"refused: item {a.item} is no longer eligible ({why}): not launched")
-    ag = herdr_agents(cfg) if not getattr(a, "probes", None) else {}
-    for x in units: x.setdefault("state", unit_state(x, hs, ag))   # finished units hold no build position
-    hn, build, why_place = choose(cfg, a, brief, mc, units, hs)
-    h = cfg.hosts[hn]; local = h.get("local", False)
-    if getattr(a, "new_worktree", None) and a.cwd:   # finding 12: --new-worktree makes its own tree
-        raise Err("--cwd with --new-worktree: --new-worktree makes its own worktree (drop --cwd)")
-    if a.kind == "review" and a.of and of and of.get("cwd") and not (a.cwd or getattr(a, "new_worktree", None)): a.cwd = of["cwd"]   # a review reads the open unit's tree it reviews
-    if not (a.cwd or getattr(a, "new_worktree", None) or getattr(a, "allow_main", False)):   # the repository fill uses (REPO:, [fill] repo): the same tree on every host, a review of landed work too (one ran in the project root, 2026-11-24)
-        from janus.actions.backlog import fill_repo
-        a.new_worktree = fill_repo(cfg, name, brief)
-    cwd, no_tree = launch_cwd(cfg, a, name)
-    shared, handover = cwd_taken(cfg, units, cwd, name, getattr(a, "resume_of", None), getattr(a, "share_with", None))
-    if shared and not (local and a.kind in ("review", "audit")):
-        raise Err(f"refused: {cwd} is the cwd of open unit(s) {', '.join(shared)}; give the unit its own worktree (H9)")
+    if hs is None:
+        with cfg.unlocked(): hs = probe_all(cfg); ag = herdr_agents(cfg)
+    else: ag = {}
+    requested_cwd, new_tree = a.cwd, getattr(a, "new_worktree", None)
+    if new_tree and requested_cwd: raise Err("--cwd with --new-worktree: --new-worktree makes its own worktree (drop --cwd)")
+    checked, rejected = {}, {}
+    while True:
+        units = launch_claim(cfg, a, brief, bd)
+        try: current_brief = brief.read_text()
+        except (OSError, UnicodeError) as e: raise Err(f"refused: brief {brief} became unreadable: {e}")
+        if current_brief != original: raise Err(f"refused: brief {brief} changed while checking the hosts; retry the launch")
+        ok, why = model_ok(cfg, mname)
+        if not ok: raise Err(f"model {mname}: {why}")
+        for x in units: x.setdefault("state", unit_state(x, hs, ag))
+        a.cwd, a.new_worktree = requested_cwd, new_tree
+        if a.kind == "review" and a.of and not (a.cwd or a.new_worktree):
+            a.cwd = next((x.get("cwd") for x in units if x["name"] == a.of), None)
+        if not (a.cwd or a.new_worktree or getattr(a, "allow_main", False)):
+            from janus.actions.backlog import fill_repo
+            a.new_worktree = fill_repo(cfg, name, brief)
+        cwd, no_tree = launch_cwd(cfg, a, name)
+        shared, handover = cwd_taken(cfg, units, cwd, name, getattr(a, "resume_of", None), getattr(a, "share_with", None))
+        def preflight(n):
+            return shared_tree_refusal(a, cfg.hosts[n].get("local"), cwd, shared) or rejected.get((n, cwd, no_tree))
+        try:
+            hn, build, why_place = choose(cfg, a, brief, mc, units, hs, exclude=getattr(a, "exclude_hosts", None),
+                                          feasibility=preflight, brief_text=original, split_build=not no_tree)
+        except PlacementError:
+            if not getattr(a, "auto", False):
+                request = {k: getattr(a, k, None) for k in ("kind", "tier", "budget", "item", "host", "test_host", "cwd", "new_worktree", "resume_of", "share_with")}
+                remember_placement(cfg, name, {**request, "brief": str(brief.resolve()), "model": requested_model})
+            raise
+        key = (hn, cwd, no_tree)
+        if cfg.hosts[hn].get("local") or key in checked: break
+        # The path check may use ssh. A competing launch can claim this item, tree, name or capacity in the meantime.
+        try:
+            with cfg.unlocked(): checked[key] = unit_preflight(cfg, a, original, cwd, no_tree, [], hn)
+        except LockLost: raise
+        except (Err, OSError) as exc: rejected[key] = str(exc)
     if handover:   # finding 5: the handover is refused BEFORE the successor starts, never after it launched
         from janus.actions.lifecycle import uncollected
         hand = next((x for x in units if x["name"] == handover), None)
@@ -724,6 +911,7 @@ def cmd_launch(cfg, a):
         if agent_live(hand or {}, hst):
             raise Err(f"{handover}: cannot hand over its tree: its agent is {what}; stop it first (janus stop {handover}), then hand its tree over")
     if main_checkout(cwd) and not a.allow_main: raise Err(f"refused: {cwd} is a main checkout with linked worktrees; use a worktree (or --allow-main)")
+    h = cfg.hosts[hn]; local = h.get("local", False)
     outd = cfg.p("out", "out") / name   # made only once every refusal is behind (brief_plan below): a refused launch leaves nothing
     rbrief, rcwd = str(brief), str(cwd)
     budget = None
@@ -734,16 +922,10 @@ def cmd_launch(cfg, a):
         if why: raise Err(why)
     say(f"launch {name}: model={mname} host={hn} builds on {build} ({why_place}) cwd={cwd}")
     if no_tree: say(no_tree)
-    btext = brief.read_text()
-    if not local:   # every path the brief names must reach the agent there (refused before anything is recorded)
-        btext, bcopy, bnotes = brief_plan(cfg, h, name, cwd, btext)
-        for n_ in bnotes: say(f"note: {n_}")
-        if bcopy or btext != brief.read_text(): say(f"brief for {hn}: {len(bcopy)} file(s) copied to {h['root']}/ctx/{name}, paths rewritten")
-        # scoped-collect 1: the project root is never copied to a host by default (it may hold every repository, build output and
-        # cache of the project); refused here, before any secret, reservation, record, out dir, worktree or copy
-        if no_tree: raise Err(f"refused: {name} would run on {hn} in a copy of the whole project root {cwd} (no --cwd, no --new-worktree and no "
-                              f"{cfg.p('worktrees', 'worktrees') / name}): launch with --new-worktree <repo> (a fresh worktree of that repository is made "
-                              "and copied) or --cwd <its worktree>")
+    btext, bcopy, bnotes = checked.get(key, (original, [], []))
+    for note in bnotes: say(f"note: {note}")
+    if not local and (bcopy or btext != original):
+        say(f"brief for {hn}: {len(bcopy)} file(s) copied to {h['root']}/ctx/{name}, paths rewritten")
     if mc["kind"] == "api":
         read_secret(cfg.prov[mc["provider"]])   # the secret store answers before anything is reserved or recorded
         ok, w = model_ok(cfg, mname)
@@ -767,7 +949,11 @@ def cmd_launch(cfg, a):
     pred = None
     u = {"v": UNIT_V, "host": hn, "build": build, "model": mname, "vendor": mc.get("vendor"), "kind": a.kind, "tier": a.tier, "brief": str(brief),
          "cwd": str(cwd), "rcwd": rcwd, "started": int(now()), "via": "starting", "budget": budget}
-    if not cfg.run.dry: u["busy"] = busy_mark("launch")   # the remote part below runs without the writer lock: this says so (check: unit:<n>:interrupted)
+    preferred_build, source, build_needs = placement_inputs(cfg, name, original)
+    if a.test_host or source == "TEST-HOST": u["preferred_build"] = a.test_host or preferred_build
+    if build_needs: u["build_needs"] = build_needs
+    if no_tree: u["implicit_project_root"] = True
+    if not cfg.run.dry: u["busy"] = {**busy_mark("launch"), "phase": "preparing"}   # the remote part below runs without the writer lock: this says so (check: unit:<n>:interrupted)
     if a.of: u["of"] = a.of   # the unit a review checks (review:<unit> for a critical unit needs a later review of it)
     if getattr(a, "relaunch_of", None): u["relaunch_of"] = a.relaunch_of   # fill took over a stranded unit's item (close --duplicate-of reads it)
     if report: u["report"] = str(report); u["resume"] = True
@@ -793,7 +979,18 @@ def cmd_launch(cfg, a):
     start = report if report and report.exists() else outd / "REPORT.md" if (seed or carried) and not cfg.run.dry else None   # the report it starts from
     env = {"JANUS_ROLE": "agent", "JANUS_REPORT": str(report or outd / "REPORT.md"), "JANUS_UNIT": name, "JANUS_PROJECT": project_id(cfg), "JANUS_ROOT": str(cfg.root), "JANUS_RIGOR": level, "JANUS_BOARD": board_path(cfg, h),
            **({"BOARD_DIR": str(board_dir(cfg))} if local else {})}   # remote: <root>/bin/board.sh finds <root>/board itself
+    if not cfg.run.dry:
+        # Once this write succeeds, a lost launcher may already have touched the host.
+        u["busy"]["phase"] = "starting"
+        bd.save(u)
     snap = dict(u)
+    def record_start_target(route):
+        if cfg.run.dry: return
+        # Capture the target and its run/session before the host can accept a start, so a crash
+        # after acceptance can be reconciled using independent host observations.
+        with cfg.writer():
+            u["busy"] = {**u["busy"], "phase": "submitting", "route": route}
+            bd.save(settle_launch(bd, u, snap))
     try:
         with cfg.unlocked():   # the copy, the queueing and the start take minutes on a slow host: an ack must not wait for them (the unit is recorded starting, busy)
             if not local:
@@ -828,7 +1025,7 @@ def cmd_launch(cfg, a):
             if not report and not rep.exists() and not cfg.run.dry: rep.write_text(REPORT_SEED + "\n")
             if local:   # the brief with janus's header (the park rule) as the agent reads it: out/<unit>/<brief name>
                 rbrief = str(outd / (brief.name if (outd / brief.name).resolve() != brief.resolve() else "janus-" + brief.name))
-                if not cfg.run.dry: atomic_write(Path(rbrief), brief_header(cfg, hn, h, name, rcwd, True, build, env["JANUS_REPORT"], brief_text=btext, pred=pred, level=level) + brief.read_text())
+                if not cfg.run.dry: atomic_write(Path(rbrief), brief_header(cfg, hn, h, name, rcwd, True, build, env["JANUS_REPORT"], brief_text=btext, pred=pred, level=level, implicit_project_root=bool(no_tree)) + btext)
             u["rbrief"] = rbrief
             prompt = agent_prompt(cfg, name, rbrief, hn, env["JANUS_REPORT"], budget=budget, level=level)
             u["rcwd"] = rcwd
@@ -837,12 +1034,15 @@ def cmd_launch(cfg, a):
                 if local and not cfg.run.dry: write_cap(cfg, hn, h)
                 # the budget is reserved (cap check and the run's running row, under the ledger's lock) before anything is queued
                 run = reserve_budget(cfg, mc, name, budget); u.update(run=run, runs=[run])
+                record_start_target("pueue")
                 if local:
                     cmd = shlex.join([sys.executable, str(JANUS_SELF), "api-run", name, "--run", run, "--model", mname, "--budget", str(budget),
                                       "--brief", rbrief, "--cwd", rcwd, "--report", env["JANUS_REPORT"]])
                     rc, o, e = X(cfg, h, f"{pueue(h)} add -g agents -l {tag(cfg, name)} -w {shlex.quote(rcwd)} --print-task-id -- {pq(cmd)}", env=env)
                 else:
                     rc, o, e = api_remote(cfg, h, name, mc, rbrief, rcwd, budget, prompt, env, run=run)
+                if not cfg.run.dry and (rc in (124, 255) or (not rc and not o.strip().isdigit())):
+                    raise StartUnconfirmed(f"{name}: pueue submission outcome unknown on {hn}; janus status names its recovery")
                 if rc and not cfg.run.dry: ledger_done(cfg, cfg.prov[mc["provider"]], run, name, 0, "launch-failed")
                 if rc: raise Err("pueue add failed: " + (e or o).strip()[:100])
                 u.update(via="pueue", task=int(o.strip() or 0))
@@ -865,7 +1065,9 @@ def cmd_launch(cfg, a):
                     herdr("pane", "run", pane, "unset ANTHROPIC_API_KEY CLAUDE_CODE_MESSAGING_TOKEN HERDR_PANE_ID CLAUDE_CODE_SESSION_ID; "
                           + "; ".join(f"export {k}={shlex.quote(v)}" for k, v in envs.items()) + f"; echo env-'{name}'")
                     sh(["herdr", "pane", "wait-output", pane, "--match", f"env-{name}", "--timeout", "10000"], timeout=15)
+                    record_start_target("herdr")
                     r = sh(["herdr", "agent", "start", name, "--kind", mc["kind"], "--pane", pane, "--timeout", "90000", "--", *agent_args(mc)], timeout=100)
+                    if r[0] == 124: raise StartUnconfirmed(f"{name}: Herdr start timed out; janus status names its recovery")
                     d = past_dialogs(*herdr_screen(name, pane), tries=6)
                     if r[0] and d: raise Err("herdr agent start failed: " + (r[2] or d)[:160])
                     if d: raise Err(f"{name}: {d}")
@@ -874,13 +1076,15 @@ def cmd_launch(cfg, a):
                     agent_res(cfg, hn, h, name, u.get("pid"))
                 else: say(f"+ herdr tab create / agent start {name} --kind {mc['kind']} / agent prompt")
             else:
-                tm = tmux_name(cfg, name); u["_tm"] = tm   # a failed start stops this session (it kept running beside a relaunch: two rows)
+                tm = tmux_name(cfg, name); u.update(tmux=tm, _tm=tm)   # a failed start stops this session (it kept running beside a relaunch: two rows)
                 if per_turn(mc):   # one process per turn: the brief goes on its command line, the session id is janus's own
                     sid = turn_session(name); msgf = f"{h['root']}/run/{name}.msg"
+                    u.update(turns=True, session=sid); record_start_target("tmux")
                     u.update(via="tmux", tmux=tm, turns=True, session=sid, pid=start_turn(cfg, h, tm, turn_command(cfg, h, mc, rcwd, env, sid, msgf), prompt, msgf))
                 else:
                     e = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
                     inner = f"cd {qp(rcwd)} && exec env {e} {agent_scope(cfg, h, mc)}{shlex.join(tool_argv(mc, prompt))}"   # fixes5 item 7
+                    record_start_target("tmux")
                     u.update(via="tmux", tmux=tm, pid=start_tmux(cfg, h, tm, inner))   # launched: alive and past its startup dialogs
                 if not cfg.run.dry: u["start_state"] = "running"
                 if not cfg.run.dry: agent_res(cfg, hn, h, name, u["pid"])
@@ -888,7 +1092,11 @@ def cmd_launch(cfg, a):
                     pane, tab = new_tab(cfg, TAB_SEP.join((name, mname, hn)), cwd)
                     herdr("pane", "run", pane, f"ssh -t {shlex.quote(h['ssh'])} tmux attach -t {shlex.quote(tm)}"); u.update(pane=pane, tab=tab)
     except Err as ex:
-        if isinstance(ex, LockLost): raise   # the launch is done, the record stays starting + busy: check names it interrupted
+        if isinstance(ex, LockLost): raise
+        if isinstance(ex, StartUnconfirmed):
+            u["busy"] = {**u["busy"], "unconfirmed": True}
+            bd.save({**settle_launch(bd, u, snap), "via": "starting"})
+            raise
         if not cfg.run.dry:
             release_unqueued(cfg, mc, u)
             u = settle_launch(bd, u, snap); u["via"] = "failed"; u.pop("busy", None); bd.save(u); bd.comment(u["id"], f"{ts()} launch failed: {ex}")
@@ -897,9 +1105,11 @@ def cmd_launch(cfg, a):
             if u.get("_tm"): hrun(h, f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; tmux kill-session -t {tmux_target(u["_tm"], False)} 2>/dev/null; true')
         raise
     except Exception:   # a crash: the record stays starting + busy (check names it interrupted); a budget never queued is released
-        if not cfg.run.dry: release_unqueued(cfg, mc, u)
+        if not cfg.run.dry and (u.get("busy") or {}).get("phase") != "submitting": release_unqueued(cfg, mc, u)
         raise
+    a.placed_host = hn
     if cfg.run.dry: return
+    remember_placement(cfg, name, None)
     u = settle_launch(bd, u, snap); u.pop("busy", None)
     bd.save(u); bd.comment(u["id"], f"{ts()} launched {a.kind} on {hn} model {mname} via {u['via']}")
     chk = f"herdr {name}" if u["via"] == "herdr" else f"pueue {hn}:{u['task']}" if u["via"] == "pueue" else f"tmux {hn}:janus-{name}"
@@ -926,7 +1136,7 @@ def brief_plan(cfg, h, name, cwd, text):
     """(text for the remote agent, [(local path, path relative to the project root)] to copy, notes). A path in the unit's tree
     becomes the same path in its copy there; a path under the project's root (reports, logs, briefs) that exists here is copied
     to <root>/ctx/<unit>/ and rewritten to the copy (the root itself: that folder); a missing one under out/<unit> becomes the
-    host's out/<unit>; any other path must exist on the host. Raises Err naming every path the agent could not reach."""
+    host's out/<unit>; other existing local paths must be accessible there. Prose may also name routes or files yet to be created."""
     root = h["root"]; ctx = f"{root}/ctx/{name}"; pr = cfg.root.resolve(); cw = Path(cwd).resolve()
     rep, copy, ask, notes = {}, [], [], []
     for p in brief_paths(text):
@@ -941,8 +1151,8 @@ def brief_plan(cfg, h, name, cwd, text):
             if q.exists(): rep[p] = f"{ctx}/{rel}"; copy.append((str(rq), str(rel))); continue
             od = cfg.p("out", "out").resolve()
             if od / name in (rq, *rq.parents): rep[p] = f"{root}/out/{rq.relative_to(od)}"; continue   # the host's own out/<unit>
-            ask.append(p); continue
-        ask.append(p)
+            continue
+        if q.exists(): ask.append(p)
     if pr in [Path(p).resolve() for p in rep if rep[p] == ctx]:   # the root is named (B = <root>): B/out/x.md and out/x.md files too
         have = {r for _, r in copy}
         for m in re.finditer(r"(?<![\w./~$-])([A-Za-z0-9._-]+(?:/[A-Za-z0-9._@+-]+)+)", text):

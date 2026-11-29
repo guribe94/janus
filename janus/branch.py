@@ -43,13 +43,17 @@ def contained(c, br):
     return sh(["git", "-C", str(c), "diff", "--quiet", br, "HEAD", "--", *fs])[0] == 0 if fs else True
 
 def verify_published(c, pub):
-    """Whether a unit's recorded publication (pub: {"commit", "remote", "url", "branch"}) is on the remote now: the branch is fetched
-    again into the repository at c (only FETCH_HEAD is written) and the commit must be in its history. True or False; None when
-    it cannot be told (no repository, the fetch failed, an unknown commit): the callers refuse then (fail closed)."""
+    """Check ancestry against the exact landing tip advertised by the remote. None means verification failed."""
     g = lambda *a, t=25: sh(["git", "-C", str(c), *a], timeout=t)
     if not pub.get("commit") or not pub.get("branch") or g("rev-parse", "--git-dir")[0]: return None
-    if g("fetch", "-q", pub.get("url") or pub.get("remote") or "origin", f"refs/heads/{pub['branch']}", t=120)[0]: return None
-    rc = g("merge-base", "--is-ancestor", pub["commit"], "FETCH_HEAD")[0]
+    remote = pub.get("url") or pub.get("remote") or "origin"; ref = f"refs/heads/{pub['branch']}"
+    rc, advertised, _ = g("ls-remote", "--exit-code", "--refs", "--", remote, ref, t=120)
+    fields = advertised.strip().split()
+    if rc or len(fields) != 2 or fields[1] != ref or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", fields[0]): return None
+    tip = fields[0]   # another command can fetch a different branch into the same repository while this check runs
+    if g("cat-file", "-e", tip + "^{commit}")[0] and g("fetch", "-q", "--no-write-fetch-head", "--no-tags", "--", remote, tip, t=120)[0]:
+        return None
+    rc = g("merge-base", "--is-ancestor", pub["commit"], tip)[0]
     return True if rc == 0 else False if rc == 1 else None
 
 def published_contains(cfg, u):

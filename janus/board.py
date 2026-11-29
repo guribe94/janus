@@ -2,7 +2,7 @@
 
 board_script/board_dir/board, board_rows/board_questions, board_findings, board_files/board_alerts. A project may still
 override paths.board (board.sh stays a callable path). The board lives in .janus/board by default."""
-from janus.context import Err, JANUS_SELF, sh, now, herdr, atomic_write, JANUS_MARK, writer_lock
+from janus.context import Err, JANUS_SELF, sh, now, herdr, atomic_write, JANUS_MARK, standby, writer_lock
 import hashlib, os, re, shlex, sys, time
 from pathlib import Path
 
@@ -79,7 +79,23 @@ def cmd_send(cfg, a):
     """janus send <agent> <text>: one addressed board message from the orchestrator (board.sh send, without its path or BOARD_DIR)."""
     rc, o, e = board(cfg, "send", a.agent, a.text)
     if rc: raise Err(f"send {a.agent}: {(e or o).strip()[:160]}")
-    return 0, [f"sent to {a.agent}"]
+    from janus.units import get_unit
+    posted = f"posted to {a.agent}"
+    try: _, u = get_unit(cfg, a.agent)
+    except Err: return 0, [posted]
+    if u.get("via") != "herdr": return 0, [posted]
+    listing = herdr("agent", "list")
+    if not isinstance(listing, dict) or not isinstance(listing.get("agents"), list):
+        return 0, [posted + ". Herdr could not confirm whether the agent can read it."]
+    agent = next((row for row in listing["agents"] if row.get("name") == a.agent), {})
+    if agent and u.get("pane") and agent.get("pane_id") != u["pane"]:
+        return 0, [posted + ". Herdr lists a different pane for this name. Check its recorded pane before resuming."]
+    state = agent.get("agent_status")
+    if state == "idle":
+        return 0, [posted + f". Its turn ended. Resume it with janus resume {a.agent} --message 'Read your board message'."]
+    if not agent or state in ("done", "ended", "gone", "failed", "exited", "stopped"):
+        return 0, [posted + f". Its Herdr agent ended. Read its report and relaunch with janus launch <successor> --resume-of {a.agent}."]
+    return 0, [posted]
 
 def board_findings(cfg, names):
     """question:<id> (stays until answered), board:stale:<path>."""
@@ -109,6 +125,7 @@ def board_alerts(cfg, log):
     with writer_lock(cfg.f("alert.lock")): return _board_alerts(cfg, log)
 
 def _board_alerts(cfg, log):
+    if standby(cfg): return None   # .notify can call watch --alert independently of the regular watch pass
     qs = board_questions(cfg)
     items = [(f"q:{q}", f"QUESTION [{q}] from {ag}: {tx[:200]}") for q, ag, at, tx in (qs or [])]
     items += [(f"b:{c}:{hashlib.md5(r['text'].encode()).hexdigest()[:8]}", f"BLOCKED {c}: {r['text'][:200]}") for c, r in board_rows(cfg).items()
@@ -116,7 +133,7 @@ def _board_alerts(cfg, log):
     seen = cfg.jget("alerted.json"); new = [(k, t) for k, t in items if k not in seen]
     if not new: return None
     pane = cfg.f("pane").read_text().strip() if cfg.f("pane").exists() else ""
-    msg = (JANUS_MARK + "Board needs you now: " + " | ".join(t for _, t in new) + ". Read janus memory first; "
+    msg = (JANUS_MARK + "Board needs you now: " + " | ".join(t for _, t in new) + ". Follow standing authorization and standby. If the owner is asking for information, answer and end that turn. Otherwise read janus memory first; "
            "answer with janus answer <id> <text> (a block: janus send <agent> <text>); janus remember what every agent should know.")
     if not pane or herdr("agent", "prompt", pane, msg) is None: log(f"board alert not delivered (no orchestrator pane): {msg[:300]}"); return None
     log(f"board alert: {msg[:600]}"); cfg.jput("alerted.json", {**{k: v for k, v in seen.items() if now() - v < 7 * 86400}, **{k: now() for k, _ in new}})

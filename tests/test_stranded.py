@@ -138,14 +138,16 @@ class Redirect(Base):
         self.assertEqual([u["name"] for u in janus.stranded_cover(self.cfg, self.w.units)["x1"]], ["x1-impl", "x1-rev"])
         self.assertEqual([x[4] for x in janus.fill_candidates(self.cfg, self.w.units)], ["x1-impl-r2"])
 
-    def test_a_brief_pinned_to_the_down_host_is_not_moved(self):
-        """Catches: work pinned to a host (its hardware) silently placed elsewhere, or waiting with nobody told."""
+    def test_a_stranded_units_preferred_build_host_is_replaced(self):
+        self.cfg.c["project"]["fallback_hosts"] = ["here"]
         self.w.issue("X1"); self.stranded(); self.down("far", 45)
         Path(self.w.units[0]["brief"]).write_text("# x1-a\nITEM: X1\nTEST-HOST: far\n")
         plan, stops = janus.fill_plan(self.cfg, self.hs, self.w.units)
-        self.assertEqual(plan, []); self.assertIn("pinned to far", " ".join(stops))
+        self.assertEqual([(p[0], p[3], p[4]) for p in plan], [("x1-a-r2", "here", "here")], stops)
+        self.assertIn("far", plan[0][6])
         F = dict(janus.backlog_findings(self.cfg, self.hs, self.w.units))
-        self.assertIn("is pinned to far, which is down", F["backlog:pinned:x1-a-r2"]); self.assertNotIn("backlog:held", F)
+        self.assertIn("x1-a-r2", F["idle-with-backlog"])
+        self.assertNotIn("backlog:pinned:x1-a-r2", F)
 
 
 class Carry(Base):
@@ -218,12 +220,12 @@ class Close(Base):
         with self.assertRaises(janus.Err) as e: self.close()                     # not marked: its agent's state is unknown
         self.assertIn("stop it first", str(e.exception)); self.assertNotIn(("close", "u-g1"), [w[:2] for w in self.w.writes])
         self.mark("far", "gone"); self.ssh.clear()
+        self.assertTrue(janus.force_close_ok(self.cfg, ["close", "g1", "--force"]))
         self.close()
         self.assertIn(("close", "u-g1"), [w[:2] for w in self.w.writes])
         self.assertEqual([s for s in self.ssh if "board.sh" not in s], [])     # the gone host is not asked for anything
         self.assertEqual(self.settled, ["g1"])                                   # its budget run is settled, never left open
         self.assertTrue((self.d / ".janus/out/g1/REPORT.md").is_file())          # its report and synced output stay here
-        self.assertTrue(janus.force_close_ok(self.cfg, ["close", "g1", "--force"]))
 
     def test_force_on_a_host_that_answers_still_needs_a_stopped_agent_and_a_collected_copy(self):
         """Catches: --force on a unit without a tree of its own closing a running agent, or dropping a copy not collected."""

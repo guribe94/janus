@@ -9,7 +9,7 @@ calls none of check, status, sync, handoff, writer lock, ack or wake code. Nothi
 effect is the probe's own scratch under /tmp on each host, which `janus capacity` already makes. Standard library only."""
 import contextlib, dataclasses, datetime, json, os, queue, re, signal, sys, threading, time
 from pathlib import Path
-from janus.backlog import LOG_LABELS, LOG_RX, STRANDED, checklist_line, checklist_totals, covered_items, eligible_items, item_actors, item_holds, item_progress, norm_item, stranded_status, unit_items
+from janus.backlog import LOG_LABELS, STRANDED, checklist_line, checklist_totals, covered_items, eligible_items, item_actors, item_holds, item_progress, norm_item, ordinary_work, work_item, stranded_status, unit_items
 from janus.beads import unit_record
 from janus.actions.jobs import job_progress
 from janus.cap import CAP_DEFAULTS, capv
@@ -124,7 +124,8 @@ def latest_closed(us):
 def collect_backlog(cfg):
     keep = lambda i: {k: i.get(k) for k in ("id", "title", "labels", "status", "external_ref", "created_at", "description", "priority")}
     return {"ready": [keep(i) for i in bd_json(cfg, "ready", "-n", "0")],
-            "items": [keep(i) for i in bd_json(cfg, "list", "--label", "backlog", "--status", "open,in_progress", "-n", "0")]}
+            "items": [keep(i) for i in bd_json(cfg, "list", "--status", "open,in_progress", "-n", "0")
+                      if str(i.get("external_ref") or "").startswith("backlog:") or ordinary_work(i)]}
 
 def collect_reports(cfg, units):
     """{unit: what its local report says}: verdict (report.json first, then the prose; PENDING/WAITING are none), the jobs it waits
@@ -145,7 +146,7 @@ def collect_checklist(cfg, units, backlog, closed):
     """The checklist's totals as janus report and status give them (backlog.checklist_totals) and the ready items without a usable
     brief, by id (the selection fill uses, over what bd --readonly answered and the brief files). Reads only."""
     from janus.actions.backlog import brief_dir, brief_index, usable_brief
-    iss = {i["external_ref"]: i for i in (backlog or {}).get("items", []) if str(i.get("external_ref") or "").startswith("backlog:")}   # bd --readonly's answer
+    iss = {i["external_ref"] if str(i.get("external_ref") or "").startswith("backlog:") else i["id"]: i for i in (backlog or {}).get("items", [])}   # bd --readonly's answer
     tot = checklist_totals(cfg, units, iss)
     prog = item_progress(cfg, units + closed, iss)   # each item's units, open and closed: the Backlog's UNITS, STATE and LAST
     items_of = {}
@@ -160,14 +161,16 @@ def collect_checklist(cfg, units, backlog, closed):
     holds = item_holds(cfg, iss)   # fill's holds: the beads label and a draft's HOLD: line
     try: acc = accepted_items(cfg)
     except Err: acc = None   # the rest of the checklist stands; accepted shows as unknown
-    more = {"by": by, "strand": strand, "lead": lead, "progress": prog, "items_of": items_of, "holds": holds, "accepted_at": acc}
-    if tot is None: return {"line": checklist_line(None), "missing": [], "cov": sorted(covered_items(cfg, units, iss)), **more}
+    actors = item_actors(cfg, iss)
+    more = {"actors": actors, "by": by, "strand": strand, "lead": lead, "progress": prog, "items_of": items_of, "holds": holds, "accepted_at": acc}
+    cov = tot["cov"] if tot else covered_items(cfg, units, iss)
     missing = None   # unknown while the backlog cannot be read
     if backlog is not None:
-        items = eligible_items(iss, {i.get("id") for i in backlog["ready"]}, tot["cov"], item_actors(cfg, iss), item_holds(cfg, iss))
+        items = eligible_items(iss, {i.get("id") for i in backlog["ready"]}, cov, actors, holds)
         ever = {u["name"] for u in units} | {u["name"] for u in closed}
         idx = brief_index(cfg); missing = [clean(it) for _, _, it, _ in sorted(items) if not usable_brief(cfg, it, idx, ever)]
-    return {"line": clean(checklist_line(tot, missing), 600), "missing": missing, "cov": sorted(tot["cov"]), "briefs": brief_dir(cfg), "done": tot["done"], "total": tot["total"], **more}
+    if tot: more.update(done=tot["done"], total=tot["total"])
+    return {"line": clean(checklist_line(tot, missing), 600), "missing": missing, "cov": sorted(cov), "briefs": brief_dir(cfg), **more}
 
 def accepted_items(cfg):
     """{item (norm_item form): when the owner accepted it}: the closed backlog issues' closed_at (janus backlog set status=DONE closes
@@ -541,7 +544,7 @@ BACKLOG_ORDER = {"units-done": -1, "ready": 0, "relaunch": 1, "no-brief": 2, "op
 
 BACKLOG_WORDS = {"ready": "ready: janus fill launches it", "relaunch": "relaunch: its unit's host is gone", "no-brief": "ready, no brief: write one",
                  "open-unit": "in progress", "waiting": "waiting on another item", "held": "held", "owner": "owner's",
-                 "units-done": "all units done: close it or brief the rest"}
+                 "units-done": "review for acceptance or brief the rest"}
 
 def units_cell(p):
     """The UNITS cell of a backlog item: its units done, blocked (BLOCKED or FAILED), unfinished (closed with no final verdict) and
@@ -551,7 +554,7 @@ def units_cell(p):
     return (f"{len(p['done'])} done" + (f", {b} blocked" if b else "") + (f", {left} unfinished" if left else "")
             + (f", {len(p['open'])} open: {p['open'][0]}" if p["open"] else ""))
 
-def backlog_rows(data, units, now, stale, covered=(), missing=None, briefs="briefs", by=None, lead=(), progress=None, holds=None):
+def backlog_rows(data, units, now, stale, covered=(), missing=None, briefs="briefs", by=None, lead=(), progress=None, holds=None, actors=None):
     """covered, missing: the checklist source's items live open units cover (their --item or brief ITEM: line; a unit on a stranded
     host covers nothing) and ready items without a usable brief, as collected (render reads no file); briefs: the configured briefs
     folder a missing brief is written in; by: item -> [(unit, host, stranded)] of every open unit that names it."""
@@ -564,38 +567,32 @@ def backlog_rows(data, units, now, stale, covered=(), missing=None, briefs="brie
     for i in data.get("items", []):
         labels = [clean(l) for l in i.get("labels") or []]
         if skip & set(labels) or labels and set(labels) & LOG_LABELS: continue
-        ref = str(i.get("external_ref") or "")[8:]; k = norm_item(ref)
-        actor = next((l[6:] for l in labels if l.startswith("actor:")), "agent")
+        checklist = str(i.get("external_ref") or "").startswith("backlog:")
+        ref = work_item(i["external_ref"]) if checklist else str(i.get("id") or ""); k = norm_item(ref)
+        actor = (actors or {}).get(k, "agent")
         hold = next((l[5:] for l in labels if l.startswith("hold:")), None) or (holds or {}).get(k)   # as fill holds it (backlog.item_holds)
         state = "open-unit" if k in covered else "held" if hold else "owner" if actor != "agent" else \
-            ("relaunch" if k in strand else "no-brief" if k in nob else "ready") if i.get("id") in ready else "waiting"
+            ("relaunch" if k in strand else "no-brief" if k in nob else "ready") if i.get("id") in ready and (not checklist or "backlog-ready" in labels) else "waiting"
         p = (progress or {}).get(k) or {}
-        if state == "no-brief" and p.get("done") and not p.get("open"): state = "units-done"   # its work landed; nothing waits to launch
+        if state == "no-brief" and p.get("done") and not p.get("open"): state = "units-done"   # a reported result awaits acceptance
         us = by.get(k, []); t0 = epoch(i.get("created_at")); title = clean(i.get("title")).removeprefix("backlog: ") or ref or str(i.get("id"))   # every item's title starts so: the column is for the item
         host = ",".join(dict.fromkeys(h for _, h, s in us if s == (state == "relaunch"))) if state in ("open-unit", "relaunch") else "-"
+        close = (f"janus backlog set {ref} status=DONE --unit {(p.get('done') or ['<unit>'])[0]}" if checklist else f"janus bead close {ref} --reason <acceptance>")
         mean = {"open-unit": "an open unit on a host that answers covers it (open, not necessarily running)", "ready": "not blocked by beads: janus fill may launch it",
                 "relaunch": "only units on hosts that are down cover it: janus fill relaunches it on a host that answers, from their report and synced changes",
                 "no-brief": f"ready, but no usable brief: write {briefs}/<unit>.md with ITEM: {ref}", "owner": "someone else does it",
                 "waiting": "open, but beads does not list it ready (blocked or deferred)",
-                "units-done": f"every unit of it ended, {len(p.get('done', []))} landed DONE, none is open and no brief waits: close it (janus backlog set {ref} status=DONE --unit {(p.get('done') or ['<unit>'])[0]}) or brief what is left"}.get(state) or f"held on purpose: {hold}"
+                "units-done": f"every unit of it ended, {len(p.get('done', []))} reported DONE. Verify the whole item and its published evidence before closing it ({close}), or brief what is left"}.get(state) or f"held on purpose: {hold}"
         d = [f"Item:      {title}", f"State:     {state}", f"Id:        {clean(i.get('id'))}", f"Ref:       {ref or '-'}", f"Actor:     {actor}", f"Labels:    {', '.join(labels) or '-'}",
              f"Age:       {fmt_dur(now - t0) if t0 else '?'}", f"Meaning:   {mean}"]
         if us: d.append("Open now:  " + ", ".join(f"{n} ({h}" + (", host down)" if s else ")") for n, h, s in us))
         if p.get("done"): d.append(f"Done:      {', '.join(p['done'])}")
         if p.get("blocked"): d.append(f"Blocked:   {', '.join(p['blocked'])}")
         last = f"{fmt_dur(now - p['last'])} ago" if p.get("last") else "-"
-        words = "held, all its units done: lift the hold, or close it" if state == "held" and p.get("done") and not p.get("open") else BACKLOG_WORDS.get(state, state)
+        words = "held: review completed units before acceptance" if state == "held" and p.get("done") and not p.get("open") else BACKLOG_WORDS.get(state, state)
         rows.append(Row(f"i:{i.get('id')}", (title, words + (" STALE" if stale else ""), units_cell(p), host or "-", last),
                         "warn" if stale else {"ready": "ok", "held": "dim", "owner": "dim", "open-unit": "ok", "no-brief": "warn", "relaunch": "warn", "units-done": "warn"}.get(state, ""),
                         d + ["", clean(i.get("description"), 600)], stale, state=state))
-    ids = {i.get("id") for i in data.get("items", [])}
-    for i in data.get("ready", []):   # ready work that is not a checklist item: it is queued work too
-        labels = set(i.get("labels") or []); title = str(i.get("title", ""))
-        if i.get("id") in ids or labels & ({"unit", "instruction", "backlog", "intent"} | LOG_LABELS) or any(str(l).startswith("actor:") and l != "actor:agent" for l in labels): continue
-        if title.startswith(("unit:", "janus:", "instr:", "intent:")) or LOG_RX.match(title): continue
-        t0 = epoch(i.get("created_at"))
-        rows.append(Row(f"i:{i.get('id')}", (clean(title) or str(i.get("id")), BACKLOG_WORDS["ready"] + (" STALE" if stale else ""), "-", "-", "-"), "warn" if stale else "ok",
-                        [f"Item:      {clean(title)}", "State:     ready", f"Id:        {clean(i.get('id'))}", "Meaning:   ready in beads; no unit works on it", "", clean(i.get("description"), 600)], stale, state="ready"))
     return sorted(rows, key=lambda r: (BACKLOG_ORDER.get(r.state, 4), r.cells[0].lower()))   # what fill launches next first
 
 def memory_row(ms, stale):
@@ -685,7 +682,7 @@ def derive(view, now, interval):
     rows["Ended"].sort(key=lambda r: (r.stage != "finished", -(r.when or 0), r.cells[0].lower()))   # waiting to be collected first, then newest first
     if units is not None and closed is not None: m.flow = {win: flow_counts(units, closed, rows["Ended"], accepted, now, win) for win, _ in WINDOWS}
     if S("backlog").data is not None:
-        rows["Backlog"] = backlog_rows(S("backlog").data, units, now, stale("backlog"), ck.get("cov", ()), ck.get("missing"), ck.get("briefs", "briefs"), ck.get("by"), ck.get("lead", ()), ck.get("progress"), ck.get("holds"))
+        rows["Backlog"] = backlog_rows(S("backlog").data, units, now, stale("backlog"), ck.get("cov", ()), ck.get("missing"), ck.get("briefs", "briefs"), ck.get("by"), ck.get("lead", ()), ck.get("progress"), ck.get("holds"), ck.get("actors"))
         k = {}
         for r in rows["Backlog"]: w = r.state; k[w if w in ("owner", "held") else "agent"] = k.get(w if w in ("owner", "held") else "agent", 0) + 1
         if rows["Backlog"]: m.labels["Backlog"] = ", ".join(f"{k[x]} {x}" for x in ("agent", "owner", "held") if k.get(x))   # owner and held items are not queued agent work

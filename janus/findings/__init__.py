@@ -1,7 +1,7 @@
 """Findings as data.
 
 Every problem check reports is a Finding(key, text), derived from what is observed now: it appears while its condition holds and
-is gone when the condition clears. There is nothing to acknowledge, no deadline and no stored "open since". Its family is the key
+is gone when the condition clears. A hold's review deadline belongs to the hold itself. Its family is the key
 up to the first ':'; FAMILIES is the registry of the legal families: a one-line doc and whether the watcher prompts an idle
 orchestrator for it (urgent), and whether it wakes it again while it holds (recur: dispatch work). A key of an unregistered family (a janus bug) is reported as an urgent `unregistered:<key>`
 finding, so one bad key can never cost the pass its other findings. `janus check --json` serialises the findings."""
@@ -17,7 +17,11 @@ class Family(NamedTuple):
 FAMILIES = {
     "age": Family("a lane job queued or running over its class age limit ([lanes] age)"),
     "backlog": Family("the checklist is not imported; ready items held (briefed units fill cannot place) or blocked by a beads dependency"),
-    "beads": Family("bd is unavailable: units cannot be read", urgent=True),
+    "dispatch": Family("a ready candidate needs a dispatch decision or eligibility cannot be verified", urgent=True, recur=True),
+    "hold-review": Family("an item hold needs review or renewal", urgent=True, recur=True),
+    "unblock": Family("an open unit is blocked and its item needs a decision", urgent=True, recur=True),
+    "placement": Family("pending work cannot be placed or an unavailable host may still own its execution", urgent=True, recur=True),
+    "beads": Family("open units cannot be read to verify dispatch coverage", urgent=True, recur=True),
     "blocked": Family("a host's jobs wait in an admission that says no or is paused (the cause is named)", urgent=True),
     "board": Family("a board card is blocked, has a question, is gone or silent; a host's posts wait unsynced over 3 min", urgent=True),
     "cap": Family("more agents than the owner's total or per-host cap"),
@@ -28,8 +32,8 @@ FAMILIES = {
     "git": Family("the project's repository is dirty, unpushed or has no upstream"),
     "host": Family("a host is unreachable; past [capacity] down_after_min (or marked gone) its units no longer cover their items and janus fill relaunches them elsewhere; a gone host's units to close", urgent=True),
     "handoff": Family("HANDOFF.md is over its size ([project] handoff_max_kb): it is loaded whole at every session start"),
-    "idle": Family("a host or lane has room while work waits"),
-    "idle-with-backlog": Family("ready backlog units with briefs would fit now (janus fill); ready items without a usable brief (:nobrief)", urgent=True, recur=True),
+    "idle": Family("a lane has room while queued work waits"),
+    "idle-with-backlog": Family("ready units with briefs fit now (janus fill), or ready items need a usable brief (:nobrief)", urgent=True, recur=True),
     "ledger": Family("a provider ledger is malformed, implausible or holds unreconciled runs", urgent=True),
     "machine": Family("a job or tmux session on a shared host with no project id: listed, never acted on"),
     "margin": Family("a host is over its disk or memory-pressure margins", urgent=True),
@@ -62,9 +66,9 @@ class Finding(NamedTuple):
     @property
     def family(self): return family(self.key)
     @property
-    def urgent(self): return FAMILIES[self.family].urgent
+    def urgent(self): return FAMILIES[self.family].urgent or self.key.startswith("backlog:done:")
     @property
-    def recur(self): return FAMILIES[self.family].recur
+    def recur(self): return FAMILIES[self.family].recur or self.key.startswith("backlog:done:")
 
     def data(self): return {"key": self.key, "family": self.family, "text": self.text, "urgent": self.urgent}
 

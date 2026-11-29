@@ -3,13 +3,13 @@ remote copies, old test roots, cache entries over a host's disk budget)."""
 import contextlib, datetime, json, os, re, shlex, tempfile
 from pathlib import Path
 from janus.actions.landing import follow_upstream
-from janus.actions.jobs import remote_wt
+from janus.actions.jobs import job_of, remote_wt, task_rc
 from janus.actions.lifecycle import uncollected
-from janus.backlog import backlog_issues, norm_item
+from janus.backlog import backlog_cfg, backlog_items, backlog_issues, norm_item, ordinary_work
 from janus.beads import Beads
 from janus.board import board, board_rows
 from janus.cap import capv
-from janus.context import FIXTURE_MARK, Err, LockLost, fl, herdr, hrun, now, qp, refuse_agent, say, sh, ts
+from janus.context import FIXTURE_MARK, SSH, Err, LockLost, fl, herdr, hrun, now, qp, refuse_agent, say, sh, ts
 from janus.branch import contained, landed, landing_branch
 from janus.probe import pueue, queue_snapshot
 from janus.project import label_owner, own_card, tmux_name, unit_tmux
@@ -177,8 +177,22 @@ def tidy_out_bulk(cfg, units):
     return P
 
 TIDY_HOST = r'''PATH="$HOME/.local/bin:%(bin)s:$PATH"; root=%(root)s; rd=%(rd)s; kd=%(kd)d
-[ -n "$root" ] && [ -d "$root/worktrees" ] && for d in "$root"/worktrees/*/; do [ -d "$d" ] && n=${d%%/}; [ -d "$d" ] && echo "copy ${n##*/} $(du -sm "$d" 2>/dev/null | cut -f1)"; done
-wt=%(wt)s; [ -n "$wt" ] && [ -d "$wt" ] && for d in "$wt"/*/; do [ -d "$d" ] && n=${d%%/} && echo "tree ${n##*/}"; done
+inventory() {
+    base=$1; kind=$2
+    if [ -L "$base" ]; then echo "incomplete symlinked $base"; return; fi
+    [ -d "$base" ] || return 0
+    if [ ! -r "$base" ] || [ ! -x "$base" ]; then echo "incomplete unreadable $base"; return; fi
+    for d in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+        if [ -L "$d" ]; then echo "incomplete symlinked $d"; continue; fi
+        [ -d "$d" ] || { [ "$kind" = hardware ] && [ -e "$d" ]; } || continue
+        if size=$(du -sm "$d" 2>/dev/null); then echo "$kind ${d##*/} ${size%%%%[[:space:]]*}"
+        else echo "incomplete cannot measure $d"; fi
+    done
+}
+wt=%(wt)s; if [ -n "$root" ]; then
+    inventory "$root/worktrees" copy; inventory "$root/hw-data" hardware
+fi
+[ -z "$wt" ] || inventory "$wt" tree
 [ -d "$rd" ] && echo "runfiles $(find "$rd" -maxdepth 1 -type f -mtime +$kd \( -name '*.log' -o -name '*.sh' -o -name '*.rc' -o -name '*.cmd' -o -name '*.out' -o -name '*.err' -o -name '*.done' \) 2>/dev/null | wc -l | tr -d ' ')"
 # a wait file whose pid is not its job any more (killed, reboot, pid reused): it read as a job waiting ([old-rule:mac]) and as one ahead
 [ -d "$rd" ] && for f in "$rd"/*.wait "$rd"/*.gwait; do [ -e "$f" ] || continue; p=; read -r p _ < "$f" 2>/dev/null; b=${f##*/}; b=${b%%.*}; kill -0 "$p" 2>/dev/null && ps -p "$p" -o command= 2>/dev/null | grep -qF -- "$b" && continue; echo "stalewait $f"; done
@@ -198,6 +212,86 @@ def orphan_session(cfg, s, units, au):
     u = au.get(base[6:])
     return "its unit is closed" if u and u.get("status") == "closed" else "no open unit records it"
 
+def mirror_jobs(cfg, host):
+    """Recorded source paths and unit owners for remote job trees. A job can use another tree name than its unit."""
+    trees = {}
+    for path in (cfg.f("runs") / "jobs").glob("*.json"):
+        spec = cfg.jget(f"runs/jobs/{path.name}"); src = str(spec.get("wt") or "")
+        if spec.get("host") == host and src: trees.setdefault(Path(src).name, set()).add((spec.get("unit") or "", src))
+    return trees
+
+def mirror_queue(cfg, n, h):
+    """Tree and unit names used by unfinished tasks. An unattributed task protects every mirror on this host."""
+    rc, out, _ = hrun(h, f"{pueue(h)} status --json", timeout=30)
+    listing = None if rc else queue_snapshot(out)
+    if listing is None: return {"*": "queue unavailable"}
+    used = {}
+    for tid, task in listing["tasks"].items():
+        if task_rc(task) is not None: continue
+        command = str(task.get("command") or "")
+        jid = job_of({"command": command})
+        spec = cfg.jget(f"runs/jobs/{jid}.json") if jid and re.fullmatch(r"[A-Za-z0-9._-]+", jid) else {}
+        why = f"unfinished queue task {n}:{tid}"
+        if spec.get("host") != n or str(spec.get("task")) != tid or not spec.get("wt"):
+            return {"*": why + " has unverified tree ownership"}
+        used[Path(spec["wt"]).name] = why
+        if spec.get("unit"): used[spec["unit"]] = why
+        # Also protect any other managed worktree explicitly named by this job.
+        text = " ".join(str(x or "") for x in (command, task.get("path"), spec.get("cmd")))
+        for base in {h["root"].rstrip("/") + "/worktrees", remote_wt(h, "").rstrip("/")}:
+            tail = re.sub(r"^(?:\$HOME|\$\{HOME\}|~)/", "/", base)
+            for name in re.findall(re.escape(tail) + r"/([A-Za-z0-9._-]+)", text): used[name] = why
+    return used
+
+def queue_use(queue, name, jobs):
+    for key in ("*", name, *(owner for owner, _ in jobs.get(name, ()))):
+        if key in queue: return queue[key]
+    return None
+
+def mirror_owners(name, units, au, jobs):
+    owners = {name} if name in au else set()
+    owners.update(owner for owner, _ in jobs.get(name, ()))
+    if not owners or "" in owners: return owners, "no verified unit owner"
+    if any(u["name"] in owners or any(Path(u.get(key) or "/").name == name for key in ("cwd", "rcwd")) for u in units):
+        return owners, "an open unit uses this tree"
+    if any(au.get(owner, {}).get("status") != "closed" for owner in owners): return owners, "unit ownership or closure unverified"
+    return owners, None
+
+def remote_tree_safe(h, base, name):
+    """Fail closed on unreadable scans, symlinked roots and host-only captures or reports."""
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", name): return False
+    checks = " -o ".join(f"-name {shlex.quote(x)}" for x in ("hw-data", "recordings", "sessions", *sorted(OUT_KEEP)))
+    tree = base.rstrip("/") + "/" + name
+    script = f"base={qp(base)}; tree={qp(tree)}; [ -d \"$tree\" ] && [ ! -L \"$tree\" ] && [ ! -L \"$base\" ] && [ ! -L {qp(h['root'])} ] || exit 1; "
+    script += rf'm=$(find "$tree" \( {checks} \) -print -quit) || exit 1; [ -z "$m" ]'
+    return hrun(h, script, timeout=60)[0] == 0
+
+def mirror_kept(cfg, n, h, where, name, units, au, jobs, queue):
+    """None only for an old, demonstrably redundant test copy. Remote-only files can be hardware evidence."""
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", name): return "unrecognized tree name"
+    if units is None or cfg.run.all_units_err: return "unit ownership unavailable"
+    records = jobs.get(name, set())
+    owners, why = mirror_owners(name, units, au, jobs)
+    if why: return why
+    if any(not closed_ts(au[owner]) or closed_ts(au[owner]) >= now() - tset(cfg, "keep_days") * 86400 for owner in owners):
+        return f"within {tset(cfg, 'keep_days')}-day retention or closure date unavailable"
+    if reason := queue_use(queue, name, jobs): return reason
+    sources = {src for _, src in records}
+    if not sources and name in au: sources.add(str(au[name].get("cwd") or ""))
+    if len(sources) != 1: return "ambiguous source for comparison"
+    src = Path(sources.pop())
+    if not src.is_absolute() or not src.is_dir() or src.is_symlink() or src.name != name: return "source tree unavailable for comparison"
+    remote = (h["root"].rstrip("/") + "/worktrees/" + name) if where == "copy" else remote_wt(h, name)
+    artifacts = sorted(set(tset(cfg, "artifacts") or []) & {"target", "node_modules", ".venv"})
+    if not remote_tree_safe(h, remote.rpartition("/")[0], name): return "unsafe tree path, retained evidence or unreadable content"
+    for home in ("$HOME/", "${HOME}/", "~/"):
+        if remote.startswith(home): remote = remote[len(home):]; break
+    # Dry-run in the remote-to-local direction: any extra or changed remote file is retained, including ignored raw captures.
+    exclude = [word for artifact in artifacts for word in ("--exclude", f"/{artifact}/")]
+    rc, changes, _ = sh(["rsync", "-rlDnc", "--itemize-changes", *exclude, "-e", " ".join(SSH), f"{h['ssh']}:{remote}/", f"{src}/"], timeout=180)
+    if rc or changes.strip(): return "source comparison unavailable or remote contains unique files"
+    return None
+
 def tidy_host(cfg, n, h, units, au, kept=None):
     """[(kind, target, why, mb)] on host n (one shell call): synced copies of closed units, the trees janus run synced for them,
     old run files, our stopped containers, cache entries over the disk budget; plus ("disk", n, why, over_mb) when over budget.
@@ -206,22 +300,43 @@ def tidy_host(cfg, n, h, units, au, kept=None):
     root = h.get("root", "") if not h.get("local") else ""; wt = remote_wt(h, "").rstrip("/") if root else ""   # a [hosts] worktrees folder: job trees only
     rc, o, e = hrun(h, TIDY_HOST % {"bin": h.get("bin", ""), "root": qp(root) if root else "''", "rd": qp(h["_rd"]), "kd": int(tset(cfg, "keep_days")), "wt": qp(wt) if wt and wt != f"{root}/worktrees" else "''",
                                     "caches": " ".join(qp(c) for c in caches) or "''"}, timeout=180)
-    if rc: return []
+    if rc:
+        note = f"inventory incomplete (host scan exited {rc}); no remote copies judged"
+        if kept is None: say(f"tidy: {n}: {note}")
+        else: kept.append((n, note))
+        return []
     P, open_ = [], {u["name"] for u in units or []}; cache, total = [], 0   # units None: beads unreadable, nothing that needs them is judged
+    jobs = None; queue = None
     for l in o.splitlines():
         f = l.split(None, 3)
         if not f: continue
-        if f[0] in ("copy", "tree") and len(f) >= 2 and units is not None and f[1] not in open_:
-            u = au.get(f[1]); mb = int(fl(f[2]) if len(f) > 2 else 0); why = None
-            if not (u and u.get("status") == "closed"): why = "no unit of this name: not judged"
-            elif f[0] == "copy" and u.get("host") == n:
-                why = uncollected(cfg, {**u, "via": u.get("via") if u.get("via") not in ("failed", "starting") else "x"})
-                if not why: P.append(("remote-copy", f"{n}:{f[1]}", "its unit is closed and its copy holds nothing uncollected", mb))
-            # a tree janus run synced there for a unit of another host (or into the host's worktrees folder): a mirror of the unit's
-            # own tree plus build output, covered by no rule (78 of them filled one host's disk)
-            elif closed_ts(u) < now() - tset(cfg, "keep_days") * 86400:
-                P.append(("job-tree", f"{n}:{f[0]}/{f[1]}", f"the tree janus run synced for a unit closed over {tset(cfg, 'keep_days')} days (a mirror of its tree, plus build output)", mb))
-            if why and kept is not None: kept.append((f"{n}:{f[1]}", why))
+        if f[0] == "incomplete":
+            note = "inventory incomplete: " + l.partition(" ")[2]
+            if kept is None: say(f"tidy: {n}: {note}")
+            else: kept.append((n, note))
+        elif f[0] in ("copy", "tree", "hardware") and len(f) >= 2:
+            entry = l.partition(" ")[2].strip()
+            name, space, amount = entry.rpartition(" ")
+            if not space or not amount.isdigit(): name, amount = entry, "0"
+            mb = int(amount); u = au.get(name); why = None
+            if f[0] == "hardware":
+                target = f"{n}:{root}/hw-data/{name}"
+                why = "host-only hardware data; retained as evidence"
+            else:
+                target = f"{n}:{name}"
+                if units is None: why = "unit ownership unavailable"
+                elif name in open_: why = "open unit"
+                elif f[0] == "copy" and u and u.get("host") == n and u.get("status") == "closed" and u.get("rcwd") == f"{root}/worktrees/{name}":
+                    if jobs is None: jobs = mirror_jobs(cfg, n); queue = mirror_queue(cfg, n, h)
+                    why = mirror_owners(name, units, au, jobs)[1] or queue_use(queue, name, jobs)
+                    if not why and not remote_tree_safe(h, root + "/worktrees", name): why = "unsafe tree path, retained evidence or unreadable content"
+                    if not why: why = uncollected(cfg, {**u, "via": u.get("via") if u.get("via") not in ("failed", "starting") else "x"})
+                    if not why: P.append(("remote-copy", target, "closed unit with no uncollected output", mb))
+                else:
+                    if jobs is None: jobs = mirror_jobs(cfg, n); queue = mirror_queue(cfg, n, h)
+                    why = mirror_kept(cfg, n, h, f[0], name, units, au, jobs, queue)
+                    if not why: P.append(("job-tree", f"{n}:{f[0]}/{name}", "closed unit test copy matches its source and no queued job uses it", mb))
+            if why and kept is not None: kept.append((target, f"{why} ({mb} MB)"))
         elif f[0] == "tmux" and len(f) > 1 and f[1].startswith("janus-") and units is not None:   # this project's session that no open unit records: its pid holds the agent's reservation (fill fitted nothing for days)
             why = orphan_session(cfg, f[1], units, au)
             if why: P.append(("tmux", f"{n}:{f[1]}", why, 0))
@@ -281,22 +396,34 @@ def old_briefs(cfg, units, au):
     if not bdir.is_dir(): return []
     iss = backlog_issues(cfg); open_items = {norm_item(k.split(":", 1)[1]) for k, i in iss.items() if i.get("status") != "closed"}
     ob = Beads(cfg).run("list", "--status", "open,in_progress", "-n", "0"); ob = ob.get("issues", ob) if isinstance(ob, dict) else ob
+    open_items.update(norm_item(i["id"]) for i in ob if i.get("id") and ordinary_work(i))
     beads = {str(i.get(k)) for i in ob for k in ("id", "title") if i.get(k)}
     names = {u["name"] for u in units}; used = {str(Path(u["brief"]).resolve()) for u in units if u.get("brief")}
+    open_rows = {}; items = backlog_items(cfg, open_rows=open_rows)
+    if items is None and backlog_cfg(cfg).get("file"): raise Err("the configured checklist cannot be read to check its brief references")
+    refs = {}
+    for item, rows in open_rows.items():
+        for name in set(re.findall(r"[A-Za-z0-9_-]+", " ".join(rows))): refs.setdefault(name.lower(), []).append(item)
+    superseded = {norm_item(k[8:]): i for k, i in iss.items() if i.get("status") == "closed" and "supersed" in str(i.get("close_reason") or "").lower()}
     holds = tidy_holds(cfg); out = []
     for f in sorted(bdir.glob("*.md")):
         try:
-            if not f.is_file() or f.stat().st_mtime >= cut: continue
+            if not f.is_file(): continue
+            young = f.stat().st_mtime >= cut
         except OSError: continue
         n = f.stem
+        try:
+            with open(f, errors="replace") as fh: m = BRIEF_ITEM.search("".join(next(fh, "") for _ in range(12)))
+        except OSError: continue
+        if m and norm_item(m.group(1)) in superseded:
+            say(f"warning: brief {n} links superseded ITEM {m.group(1)}" + (f"; kept for open row(s) {', '.join(refs[n])}" if n in refs else "; kept for relinking or manual archive"))
+            continue
+        if young or n in refs: continue
         if n in names or any(re.fullmatch(re.escape(n) + r"-r\d+", x) for x in names) or str(f.resolve()) in used or n in beads or held_by(cfg, str(f), holds): continue
         rec = au.get(n)
         if rec is not None:
             if rec.get("status") == "closed" and closed_ts(rec) < cut: out.append((f, "its unit is closed"))
             continue
-        try:
-            with open(f, errors="replace") as fh: m = BRIEF_ITEM.search("".join(next(fh, "") for _ in range(12)))
-        except OSError: continue
         if m and norm_item(m.group(1)) in open_items: continue
         out.append((f, "its item is closed" if m else "it names no item and no unit ran under its name"))
     return out
@@ -445,10 +572,31 @@ def tidy_do(cfg, kind, t):
         import shutil; shutil.rmtree(t, ignore_errors=True); return 0, ""
     hn, _, x = t.partition(":"); h = cfg.hosts.get(hn if kind != "run-files" else t, {})
     if kind == "remote-copy":
-        root = h["root"]; return hrun(h, f"cd {qp(root)} && rm -rf worktrees/{shlex.quote(x)} base/{shlex.quote(x)} briefs/{shlex.quote(x)}.md run/{shlex.quote(x)}.* ctx/{shlex.quote(x)}; true", timeout=300)[0], ""
+        root = h.get("root", "")
+        if not root or held_by(cfg, t): return 1, "unknown host root or tidy hold"
+        try: units = Beads(cfg).units()
+        except Err as e: return 1, f"cannot verify open units: {e}"
+        cfg.run.all_units = None; cfg.run.all_units_err = None
+        au = all_units(cfg); u = au.get(x) or {}; jobs = mirror_jobs(cfg, hn)
+        if u.get("status") != "closed" or u.get("host") != hn or u.get("rcwd") != f"{root}/worktrees/{x}" or any(v["name"] == x for v in units):
+            return 1, "cannot verify closed unit's own host copy"
+        if why := mirror_owners(x, units, au, jobs)[1]: return 1, why
+        if not remote_tree_safe(h, root + "/worktrees", x): return 1, "unsafe path or retained evidence"
+        if why := uncollected(cfg, {**u, "via": u.get("via") if u.get("via") not in ("failed", "starting") else "x"}): return 1, why
+        if why := queue_use(mirror_queue(cfg, hn, h), x, jobs): return 1, why
+        rc, _, err = hrun(h, f"cd {qp(root)} && rm -rf worktrees/{shlex.quote(x)} base/{shlex.quote(x)} briefs/{shlex.quote(x)}.md run/{shlex.quote(x)}.* ctx/{shlex.quote(x)}", timeout=300)
+        return rc, err
     if kind == "job-tree":
         where, _, name = x.partition("/")
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."): return 1, "not a tree name"
+        if where not in ("copy", "tree") or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", name): return 1, "not a tree name"
+        if not h.get("root") or held_by(cfg, t): return 1, "unknown host root or tidy hold"
+        try: units = Beads(cfg).units()
+        except Err as e: return 1, f"cannot verify open units: {e}"
+        cfg.run.all_units = None; cfg.run.all_units_err = None
+        jobs = mirror_jobs(cfg, hn)
+        why = mirror_kept(cfg, hn, h, where, name, units, all_units(cfg), jobs, mirror_queue(cfg, hn, h))
+        if why: return 1, why
+        if why := queue_use(mirror_queue(cfg, hn, h), name, jobs): return 1, why
         return hrun(h, f"rm -rf {qp(h['root'] + '/worktrees' if where == 'copy' else remote_wt(h, '').rstrip('/'))}/{shlex.quote(name)}", timeout=600)[0], ""
     if kind == "tmux": return hrun(h, f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; tmux kill-session -t {tmux_target(x, False)}', timeout=60)[0], ""
     if kind == "stale-wait":
@@ -514,7 +662,7 @@ def cmd_tidy(cfg, a):
     if not cfg.run.dry and not cfg.run.ro: cfg.jput("tidy.json", {"at": int(now()), "plan": [list(x) for x in P if x[0] == "disk"]})
     free1 = disk_free_gb(cfg.root)
     if free0 is not None and free1 is not None: say(f"disk free (df, the real measure; du over-counts shared clones): {free0:.1f} GB -> {free1:.1f} GB")
-    if not [x for x in P if x[0] != "disk"]: say("nothing to tidy" + "".join(f"; {x[1]}: {x[2]}" for x in P if x[0] == "disk")); return
+    if not [x for x in P if x[0] != "disk"]: say(("no confirmed removals; remote inventory incomplete" if any("inventory incomplete" in why for _, why in hk) else "nothing to tidy") + "".join(f"; {x[1]}: {x[2]}" for x in P if x[0] == "disk")); return
     for kind, t, why, mb in P:
         if kind == "disk": say(f"disk {t}: {why}"); continue
         if cfg.run.dry: say(f"would remove {kind} {t}: {why}" + (f" ({mb} MB)" if mb else "")); continue

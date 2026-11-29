@@ -193,7 +193,7 @@ class PromptFixes(unittest.TestCase):
     def test_the_opencode_launch_writes_the_absolute_report_path_in_the_header(self):
         d, cfg = project('\n[providers.oc]\nenabled = true\n[models.oc]\nprovider = "oc"\nkind = "opencode"\nmodel = "z"\n')
         (d / ".janus/briefs/u.md").write_text("TIER: NORMAL\nSCOPE: all\nWrite REPORT.md.\nPROOF: x\n")
-        hs = {"here": {"name": "here", "ok": True, "avail_mb": "64000", "disk_gb": "100", "load": "0"}}
+        hs = {"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}}
         class FakeBeads:
             def __init__(self, cfg): pass
             def units(self): return []
@@ -354,7 +354,7 @@ class LaunchQuoting(unittest.TestCase):
             def save(self, u): saved[u["name"]] = dict(u)
             def comment(self, *a): pass
         janus.Beads = FakeBeads; janus.herdr = lambda *a, **k: None   # never the live herdr session
-        hs = {"here": {"name": "here", "ok": True, "avail_mb": "64000", "disk_gb": "100", "load": "0"}}
+        hs = {"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}}
         ns = lambda unit, model, report=None: argparse.Namespace(unit=unit, kind="implement", tier="normal", host="here", model=model,
             brief=None, cwd=str(d), budget=0.5, test_host=None, allow_main=True, of=None, report=report, resume_of=None, item=None, probes=hs)
         out = io.StringIO()
@@ -395,6 +395,22 @@ class LaunchQuoting(unittest.TestCase):
         for txt in (lsh, json.loads(lcf)["script"], json.loads(lcf)["script_broad"],
                     janus.job_script(cfg, "far", cfg.hosts["far"], r, "wt (`q) x", "cat x", "j-1")):
             self.assertEqual(subprocess.run(["bash", "-n"], input=txt, text=True, capture_output=True).returncode, 0, txt)
+
+class StatusQueues(unittest.TestCase):
+    def test_ready_beads_and_observed_job_lanes_are_independent(self):
+        d, cfg = project('[hosts.far]\nssh="far"\n')
+        task = lambda status, label: {"group": "jobs", "status": status, "label": label}
+        label = janus.tag(cfg, "unit:work")
+        hs = {"here": host_probe(pueue={"tasks": {"1406": task("Running", label), "1407": task("Queued", label),
+                    "4": task({"Done": {"result": "Success"}}, label), "5": task("Running", "unit:other@another")}}),
+              "far": {"ok": False, "err": "offline"}}
+        with mock.patch.object(janus, "ready_work", return_value=[]):
+            result = janus.status_text(cfg, hs, [], [])
+        self.assertIn("Ready work: empty", result)
+        self.assertIn("here:1406", result); self.assertIn("here:1407", result)
+        self.assertNotIn("here:4 ", result); self.assertNotIn("here:5 ", result)
+        self.assertIn("far: queue unavailable", result)
+
 
 class Busy(unittest.TestCase):
     def test_busy_jobs_units_and_mutation_runs(self):
@@ -527,7 +543,7 @@ class Capacity(unittest.TestCase):
         """review-fixes8 #1: --host placed the agent with a 2-tuple where choose() unpacks 3."""
         d, cfg = project()
         a = type("A", (), {"host": "here", "test_host": None, "unit": "u", "kind": "review"})()
-        hs = {"here": {"name": "here", "ok": True, "avail_mb": "8000", "disk_gb": "100"}}
+        hs = {"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "8000", "disk_gb": "100"}}
         hn, b, why = janus.choose(cfg, a, d / ".janus/briefs/none.md", cfg.models["m"], [], hs)
         self.assertEqual((hn, b), ("here", "here"))
     def test_build_room_and_when(self):
@@ -673,16 +689,23 @@ class AdmitBound(unittest.TestCase):
 class Fill(unittest.TestCase):
     def test_fill_until_capacity_or_budget(self):
         d, cfg = project('\n[backlog]\nfile = "S.md"\n[routing]\nnormal = ["m"]\ncritical = ["m"]\n'
-                         '[hosts.b]\nssh = "b"\ncores = 4\ncores_per_job = 2\nram_gb = 8\nservices_gb = 2\njob_gb = 2\nagent_gb = 1\n')
+                         '[hosts.b]\nssh = "b"\nroot = "/janus"\ncores = 4\ncores_per_job = 2\nram_gb = 8\nservices_gb = 2\njob_gb = 2\nagent_gb = 1\n')
         (d / "S.md").write_text("| # | item | status |\n|---|---|---|\n| X1 | one | READY |\n| X2 | two | READY |\n| X3 | three | READY |\n| X4 | four | DONE |\n")
         for n, it in (("x1-a", "X1"), ("x2-a", "X2"), ("x3-a", "X3")): (d / f".janus/briefs/{n}.md").write_text(f"# {n}\nITEM: {it}\nTEST-HOST: b\n")
         cfg.hosts["here"].update(ram_gb=64, cores=16)
+        cfg.c["project"]["fallback_hosts"] = ["here"]  # a busy assigned host keeps its reservation limit even with an allowed alternative
+        for name in ("x1-a", "x2-a", "x3-a"): (cfg.p("worktrees", "worktrees") / name).mkdir(parents=True)
+        self.addCleanup(setattr, janus.Beads, "run", janus.Beads.run)
         janus.Beads.run = lambda self, *a: (_ for _ in ()).throw(janus.Err("no beads"))   # no beads here: the checklist is the backlog
         hs = {"here": host_probe(name="here"), "b": host_probe(name="b")}
         plan, stops = janus.fill_plan(cfg, hs, [])
-        self.assertEqual([x[0] for x in plan], ["x1-a", "x2-a"])               # b has 2 build slots (4 cores / 2): two agents ...
-        self.assertTrue(all(x[4] == "b" for x in plan))
-        self.assertIn("x3-a", stops[0])                                        # ... but no more queue position: nothing runs yet
+        self.assertEqual([(x[0], x[3], x[4]) for x in plan],
+                         [("x1-a", "b", "b"), ("x2-a", "b", "b")], stops)
+        self.assertIn("x3-a", " ".join(stops))
+        cfg.caps["total"] = 2
+        plan, stops = janus.fill_plan(cfg, hs, [])
+        self.assertEqual(len(plan), 2); self.assertIn("x3-a", " ".join(stops))
+        del cfg.caps["total"]
         cfg.prov["api"]["cap_usd"] = 1.5                                       # budget_per_unit 1: the second does not fit
         plan, stops = janus.fill_plan(cfg, hs, [])
         self.assertEqual(len(plan), 1); self.assertIn("budget", stops[0])
@@ -884,13 +907,14 @@ class Thrash(unittest.TestCase):
     def test_stop_newest_own_job_and_requeue(self):
         d, cfg = project('\n[hosts.far]\nssh = "x@far"\nroot = "/r"\nshared = true\nthrash_psi = 30\nthrash_min = 5\n'); cfg.run.ro = False
         jd = cfg.f("runs") / "jobs"; jd.mkdir(parents=True)
+        cfg.c["project"]["fallback_hosts"] = ["here"]  # allow pressure relief to move this job
         for jid, tid, at in (("old-1", "1", 100), ("new-2", "2", 200)):
             (jd / f"{jid}.json").write_text(json.dumps({"host": "far", "task": tid, "lane": "jobs", "unit": "u", "wt": str(d), "cmd": "make", "at": at}))
         (jd / "copied-4.json").write_text(json.dumps({"host": "far", "task": "99", "wt": str(d), "cmd": "x", "at": 999}))   # not this task
         run = lambda jid, start: {"status": {"Running": {"start": start}}, "command": f"bash /r/runs/{jid}.sh", "label": "unit:u@t", "group": "jobs"}
         hs = {"far": {"ok": True, "psi": "55.0", "pueue": {"tasks": {"1": run("old-1", "2026-01-01T10:00:00"), "2": run("new-2", "2026-01-01T11:00:00"),
                        "3": run("theirs-3", "2026-01-01T12:00:00"), "4": run("copied-4", "2026-01-01T13:00:00")}}},
-              "here": {"ok": True}}
+              "here": {"ok": True, "pueue": {"tasks": {}}}}
         calls = []; saved = (janus.cancel_job, janus.cmd_run, janus.host_cap, janus.board)
         janus.cancel_job = lambda cfg, ref, force=False: calls.append(("cancel", ref)) or [f"cancelled {ref}"]
         janus.cmd_run = lambda cfg, a: calls.append(("run", a.host, a.command, a.unit)) or print("here:9")
@@ -919,6 +943,17 @@ class Thrash(unittest.TestCase):
 class RemoteBrief(unittest.TestCase):
     """fixes10 item 4: every absolute path a brief names reaches a remote agent: its tree's paths become its copy's, files under
     the project root are copied to <root>/ctx/<unit>/, other paths must exist on the host, else the launch is refused."""
+    def test_future_paths_and_http_routes_do_not_block_existing_inputs(self):
+        d, cfg = project(); wt = d / "work"; wt.mkdir()
+        source = d / "evidence.txt"; source.write_text("observed")
+        text = f"Read {source}. Add GET /api/status, create {d}/future.tsv and use /remote/worker-only."
+        with mock.patch.object(janus, "hrun", side_effect=AssertionError("probed a future path")):
+            translated, copies, _ = janus.brief_plan(cfg, {"root": "/remote"}, "u", wt, text)
+        self.assertEqual(copies, [(str(source.resolve()), "evidence.txt")])
+        self.assertIn("/api/status", translated)
+        self.assertIn("future.tsv", translated)
+        self.assertIn("/remote/worker-only", translated)
+
     def test_paths_rewritten_copied_or_refused(self):
         r = Path(tempfile.mkdtemp(prefix="janus-rem-"))
         d, cfg = project(f'\n[hosts.far]\nssh = "nowhere"\nroot = "{r}"\n'); h = cfg.hosts["far"]
@@ -935,8 +970,9 @@ class RemoteBrief(unittest.TestCase):
             self.assertNotIn(str(d), t2)
             t3, copy, _ = janus.brief_plan(cfg, h, "u", wt, f"B = `{d}`. Read B/out/rev/REPORT.md and B/out/none.md.")
             self.assertEqual([x for _, x in copy], [".janus/out/rev/REPORT.md"])   # relative to the named root: copied, B points at ctx
-            with self.assertRaises(janus.Err) as e: janus.brief_plan(cfg, h, "u", wt, text + f"Also {d.parent}/elsewhere-xyz/f.md and /no/such/path.\n")
-            self.assertIn("/no/such/path", str(e.exception)); self.assertIn("elsewhere-xyz", str(e.exception))
+            with tempfile.NamedTemporaryFile() as external, mock.patch.object(janus, "hrun", return_value=(0, external.name, "")):
+                with self.assertRaisesRegex(janus.Err, external.name):
+                    janus.brief_plan(cfg, h, "u", wt, text + f"Also read {external.name}.\n")
         finally: janus.hrun = real
 
 class Tidy(unittest.TestCase):
