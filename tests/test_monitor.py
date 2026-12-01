@@ -142,9 +142,10 @@ class States(Base):
 
     def test_tool_model_admission_capability_freshness_and_the_handoff_checkpoint(self):
         """Catches: a unit row without its tool beside its model, a host row that hides why it does not admit, capabilities that read
-        as 'none' when never discovered (or as fresh when old, or silently when the cache is unreadable), an overview without the
+        as 'none' when the live client observation is missing, an overview without the
         handoff's current percentage."""
-        w = self.w; w.units = [unit("a", model="m")]; w.probes["far"] = probe_text(admit="paused memory", rj=0)
+        w = self.w; w.units = [unit("a", model="m")]; w.probes["far"] = probe_text(admit="paused memory", rj=0,
+            extra='clients={"claude":["subscription"],"codex":"signed out","opencode":"missing"}\n')
         (self.d / ".janus/hosts-facts.json").write_text(json.dumps({"far": {"at": time.time() - 3 * 3600, "tools": ["claude", "codex", "git"], "logins": ["claude"]}}))
         (self.d / ".janus/HANDOFF.md").write_text("# HANDOFF\n## Objective\nship x\n## Next actions\nCheckpoint: ~60% complete - parser done; tests left; blocker none\n")
         self.collect(); m = self.model(); r = {x.cells[0]: x.cells for x in m.machines}
@@ -154,7 +155,7 @@ class States(Base):
         self.assertEqual(m.rows["Overview"][0].cells[0], "Checkpoint"); self.assertIn("~60%", m.rows["Overview"][0].cells[1]); self.assertIn("tests left", m.rows["Overview"][0].cells[1])
         self.assertIn("/", next(x for x in m.rows["Active"] + m.rows["Ended"] if x.key == "a").cells[4])   # tool/model
         (self.d / ".janus/hosts-facts.json").write_text("{not json"); self.collect(); m = self.model()
-        self.assertIn("unreadable", {x.cells[0]: x.cells for x in m.machines}["far"][7]); self.assertIn("unreadable", m.rows["Overview"][-1].cells[1])
+        self.assertTrue({x.cells[0]: x.cells for x in m.machines}["far"][7].startswith("claude+ codex ("))
 
     def test_machine_row_numbers(self):
         """Catches: wrong running/queued builds, agents, load, RAM, paused or unreachable on the machine table."""

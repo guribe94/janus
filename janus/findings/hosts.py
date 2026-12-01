@@ -8,7 +8,7 @@ from janus.board import board_script
 from janus.msgboard import STALE_MIN
 from janus.cap import capv, host_cap
 from janus.context import Err, JANUS_SELF, fl, projects, ts, now
-from janus.platform import launchd_exports
+from janus.platform import herdr, launchd_exports
 from janus.probe import host_liveness, margins, room
 from janus.units import orphan_tabs, verdict, ws_id
 
@@ -24,8 +24,15 @@ def queue_waits(cfg, n, p, lands=(), most=8):
 def tidy_findings(cfg):
     """disk:<host> (over its disk budget) and tidy:<n> (what tidy can reclaim), from the watcher's last tidy pass."""
     t = cfg.jget("tidy.json"); P = t.get("plan", [])
-    F = [(f"disk:{x[1]}", f"host {x[1]} over its disk budget: {x[2]}; janus tidy --dry-run, then janus tidy") for x in P if x[0] == "disk"]
+    from janus.actions.tidy import TIDY_HOST_KINDS
     rest = [x for x in P if x[0] != "disk"]
+    cleanup_hosts = {target.split(":", 1)[0] for kind, target, _, _ in rest if kind in TIDY_HOST_KINDS and kind != "tmux"}
+    F = []
+    for kind, host, why, _ in P:
+        if kind == "disk":
+            advice = "janus tidy --dry-run, then janus tidy" if host in cleanup_hosts else "no eligible host cleanup in this inventory"
+            stamp = ts(t["at"]) if t.get("at") else "unknown"
+            F.append((f"disk:{host}", f"host {host} over its disk budget: {why} (inventory as of {stamp}); {advice}"))
     if rest:
         kinds = {}
         for x in rest: kinds[x[0]] = kinds.get(x[0], 0) + 1
@@ -208,9 +215,18 @@ def pane_findings(cfg, units, ag):
     if not ws: return F
     janus_pane = cfg.f("pane").read_text().strip() if cfg.f("pane").exists() else ""
     pane_units = {u.get("pane") for u in units}
+    support = None
     for k, a in ag.items():
         if a.get("workspace_id") != ws: continue
         if k in names or a.get("pane_id") in pane_units or a.get("pane_id") == janus_pane or k == "orchestrator": continue
+        if support is None:
+            from janus.setup import SUPPORT_TABS
+            tabs = (herdr("tab", "list", "--workspace", ws) or {}).get("tabs", [])
+            support = {t["tab_id"]: t for t in tabs if t.get("label") in SUPPORT_TABS and t.get("tab_id")}
+            roots = cfg.jget("support-panes.json")
+        tab = support.get(a.get("tab_id"))
+        if tab and (a["pane_id"] == roots.get(tab["label"]) or
+                    (tab["label"] not in roots and tab.get("pane_count") == 1)): continue
         F.append((f"orphan:pane:{a['pane_id']}", f"orphan agent {k} in pane {a['pane_id']} ({a.get('agent_status')}) has no open unit: janus tidy closes panes of closed units; otherwise register it as a unit or close it"))
     return F
 

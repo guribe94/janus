@@ -3,6 +3,8 @@
 probe/probe_all (the PROBE script, margins, room, host_cap), probe_extra (old queues, other schedulers, direct builds),
 pueue(), margins/room/cap_line. Unreachable hosts degrade to a finding with the units they held (section 9: keep)."""
 from janus.context import hrun, qp, fl, sh, now, FIXTURE_MARK, SSH
+from pathlib import Path
+from janus import client_auth
 from janus.cap import cap_lib, capv, host_cap, FACTS
 from janus.platform import HOST_FACTS, parse_facts
 from janus.templates import API_PROBE, PROBE, DIRECT_PROBE
@@ -71,11 +73,18 @@ def queue_snapshot(raw):
         elif status == "Done": return None   # terminal status without the result is incomplete
     return data
 
-def probe(name, h, ro=True, cfg=None):
+CLIENT_SCRIPT = Path(client_auth.__file__).read_text()
+
+
+def probe(name, h, ro=True, cfg=None, *, clients=False):
     """One ssh (or local sh) per host: memory, load, PSI, disk, waiting jobs, the capacity library's report (reservations, pause,
     history), other schedulers, direct builds, pueue status and tmux sessions. ro: the overload tracker is only read."""
     lib = cap_lib(cfg, name, h) if cfg else ""
-    script = PROBE % {"bin": h.get("bin", ""), "root": qp(h.get("root", "/")), "pueue": pueue(h), "extra": probe_extra(h),
+    extra = probe_extra(h)
+    if clients:
+        # Only the sanitized JSON line leaves the agent environment. A failing client does not fail the host probe.
+        extra += "\n( { " + (h.get("agent_env") or ":") + "\n} >/dev/null && python3 -c " + shlex.quote(CLIENT_SCRIPT) + " ) 2>/dev/null"
+    script = PROBE % {"bin": h.get("bin", ""), "root": qp(h.get("root", "/")), "pueue": pueue(h), "extra": extra,
                                 "rd": qp(h["_rd"]), "ro": "1" if ro else "", "cap": lib or "cap_report() { :; }"}
     observed_at = now()
     rc, o, e = hrun(h, script, timeout=25)
@@ -89,7 +98,11 @@ def probe(name, h, ro=True, cfg=None):
          "tmux_dead": {l[0]: (l[2] if len(l) > 2 else "") for l in tl if l[1:2] == ["dead"]}, **{k: [] for k in LIST_KEYS}}
     for l in head.splitlines():
         k, _, v = l.partition("=")
-        if k in LIST_KEYS: p[k].append(v)
+        if k == "clients":
+            try: snapshot = json.loads(v)
+            except ValueError: continue
+            if isinstance(snapshot, dict): p["clients"] = snapshot
+        elif k in LIST_KEYS: p[k].append(v)
         else: p[k] = v
     p["reports"] = dict(x.split(" ", 1) for x in p.pop("report") if " " in x)   # unit -> its remote report's mtime
     p["pueue"] = queue_snapshot(pj)
@@ -107,7 +120,7 @@ def discover(name, h):
 
 def host_facts(cfg, refresh=False):
     """{host: facts} from the cache (.janus/hosts-facts.json); a host never discovered, or older than [capacity] discover_h
-    (default 24) when refresh is "stale", or every host when refresh is True, is discovered now (in parallel). A read-only run
+    (default 1) when refresh is "stale", or every host when refresh is True, is discovered now (in parallel). A read-only run
     keeps what it found in memory only. An unreachable host keeps its last facts."""
     old = cfg.jget(FACTS); ttl = capv(cfg, {}, "discover_h") * 3600
     todo = [n for n in cfg.hosts if refresh is True or n not in old or (refresh == "stale" and now() - old[n].get("at", 0) > ttl)]
@@ -118,7 +131,7 @@ def host_facts(cfg, refresh=False):
 
 def probe_all(cfg):
     with cf.ThreadPoolExecutor(8) as ex:   # check refreshes the discovery (beside the probes) once it is older than discover_h
-        fut = ex.submit(host_facts, cfg, "stale"); ps = list(ex.map(lambda kv: probe(*kv, ro=cfg.run.ro, cfg=cfg), cfg.hosts.items())); discovered = fut.result()
+        fut = ex.submit(host_facts, cfg, "stale"); ps = list(ex.map(lambda kv: probe(*kv, ro=cfg.run.ro, cfg=cfg, clients=True), cfg.hosts.items())); discovered = fut.result()
     d = {p["name"]: {**p, "facts": discovered.get(p["name"])} for p in ps}
     un = cfg.jget("hosts.json"); mk = cfg.jget(MARKS)
     for n, p in d.items():

@@ -50,15 +50,21 @@ def support_tabs(cfg, want):
     if not want:
         gone = [t for t in tabs if t.get("label") in SUPPORT_TABS]
         for t in gone: herdr("tab", "close", t["tab_id"])
+        cfg.jput("support-panes.json", {})
         return [t["label"] for t in gone]
     have, made = {t.get("label") for t in tabs}, []
+    roots = cfg.jget("support-panes.json")
     # plain shell loops: `watch` is not installed on the Mac (M10)
     for lab, cmd in (("status", "while :; do clear; janus status; sleep 60; done"),
                      ("board", f"while :; do clear; BOARD_DIR={shlex.quote(str(board_dir(cfg)))} {shlex.quote(str(board_script(cfg)))} summary; sleep 60; done"),
                      ("watcher", f"tail -f {shlex.quote(str(cfg.f('watch.log')))}")):
         if lab in have: continue
         r = herdr("tab", "create", "--workspace", ws, "--label", lab, "--cwd", str(cfg.root), "--no-focus")
-        if r: herdr("pane", "run", r["root_pane"]["pane_id"], cmd); made.append(lab)
+        if r:
+            pane = r["root_pane"]["pane_id"]
+            herdr("pane", "run", pane, cmd); made.append(lab)
+            roots[lab] = pane
+            cfg.jput("support-panes.json", roots)
     return made
 
 def cmd_switch(cfg, a):

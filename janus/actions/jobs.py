@@ -10,6 +10,7 @@ from janus.board import board
 from janus.cache import cache_key, input_hashes, lookup as cache_lookup, record as cache_record, settle as cache_settle
 from janus import lane
 from janus.cap import cap_call, cap_lib, cap_nums, capv, class_rows, host_cap
+from janus.client_auth import CLIENTS
 from janus.context import Err, LockLost, JANUS_SELF, SSH, atomic_write, fl, hrun, now, pq, qp, say, sh, ts
 from janus.platform import ARCH, CACHE_ENV, MAXRSS_PY, cache_env_sh
 from janus.project import own_label, tag, untagged
@@ -1132,22 +1133,18 @@ def facts_line(n, f):
     extra = [x for x in f["features"] if x not in f["tools"] and x not in (f.get("os"), f.get("arch"))]
     caches = " ".join(f"{k}={v}" for k, v in sorted(f.get("caches", {}).items()))   # facts saved by an older janus have neither key
     return (f"{n}: {f.get('os')} {f.get('arch')}, {f.get('cores')} cores, {(f.get('mem_mb') or 0) / 1024:.1f} GB RAM, {f.get('disk_gb')} GB free; "
-            f"tools {' '.join(tools) or '-'}; features {' '.join(extra) or '-'}; logins {' '.join(f['logins']) or '-'}; "
+            f"tools {' '.join(tools) or '-'}; features {' '.join(extra) or '-'}; "
             f"devices {' '.join(f['devices']) or '-'}; container {f.get('container') or '-'}; caches {caches or '-'} (as of {ts(f.get('at'))})")
 
-CLIENTS = ("claude", "codex", "opencode")
-
-def clients_line(cfg, n, f):
-    """installed (on the host's PATH), configured (a login present there: its presence only, never the credential) and usable (a
-    janus model of that tool is allowed by the one config and may run on the host) for each coding client. A host never
-    discovered says unknown, never absent."""
-    if not f: return f"  clients: unknown ({n} not discovered)"
-    from janus.ledger import model_tool
-    from janus.ledger import model_ok
+def clients_line(cfg, n, clients):
+    from janus.ledger import login_refusal, model_ok
     out = []
     for c in CLIENTS:
-        use = [m for m, mc in cfg.models.items() if model_tool(mc) == c and n in mc.get("hosts", list(cfg.hosts)) and model_ok(cfg, m)[0]]
-        out.append(f"{c}: " + ("installed" if c in f["tools"] else "absent") + (", login present" if c in f["logins"] else "") + (f", usable via {'/'.join(use)}" if use and c in f["tools"] else ", not usable by janus config"))
+        state = clients.get(c, "unknown")
+        label = ", ".join(state) if isinstance(state, list) else state
+        use = [m for m, mc in cfg.models.items() if mc.get("kind") == c and n in mc.get("hosts", cfg.hosts)
+               and model_ok(cfg, m)[0] and not login_refusal(cfg, mc, clients)]
+        out.append(f"{c}: {label}" + (f", usable via {'/'.join(use)}" if use else ""))
     return "  clients: " + "; ".join(out)
 
 def cmd_hosts(cfg, a):
@@ -1157,13 +1154,17 @@ def cmd_hosts(cfg, a):
     if getattr(a, "mark", None): return mark_host(cfg, *a.mark)
     cfg.run.ro = cfg.run.ro or not a.refresh   # only --refresh saves what it found
     fs = host_facts(cfg, refresh=True if a.refresh else "stale")
-    with cf.ThreadPoolExecutor(8) as ex: hs = dict(zip(cfg.hosts, ex.map(lambda n: probe(n, cfg.hosts[n], ro=True, cfg=cfg), cfg.hosts)))
+    with cf.ThreadPoolExecutor(8) as ex: hs = dict(zip(cfg.hosts, ex.map(lambda n: probe(n, cfg.hosts[n], ro=True, cfg=cfg, clients=True), cfg.hosts)))
     use = {n: class_rows(p) if p["ok"] else [] for n, p in hs.items()}
-    if a.json: return 0, [json.dumps({n: {**(fs.get(n) or {}), "usage": use[n]} for n in cfg.hosts}, indent=1)]
+    observations = {n: hs[n].get("clients", {}) for n in cfg.hosts}
+    if a.json:
+        return 0, [json.dumps({n: {**(fs.get(n) or {}), "clients": clients,
+                                  "logins": [c for c in CLIENTS if isinstance(clients.get(c), list) and clients[c]],
+                                  "usage": use[n]} for n, clients in observations.items()}, indent=1)]
     m = lambda s: "-" if s is None else f"{s / 60:.0f}m" if s >= 90 else f"{s}s"
     L = []
     for n in cfg.hosts:   # per job class: runs, expected run time, learned cores (the host's own cap.sh numbers)
-        L.append(facts_line(n, fs.get(n))); L.append(clients_line(cfg, n, fs.get(n)))
+        L.append(facts_line(n, fs.get(n))); L.append(clients_line(cfg, n, observations[n]))
         L += [f"  {u['class']}: {u['runs']} runs, expect {m(u['expect_s'])}, {u['cores']} core(s)" for u in use[n][:8]]
     return 0, L
 

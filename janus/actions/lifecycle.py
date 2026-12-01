@@ -766,6 +766,12 @@ def answer_unit(cfg, name, q, text):
     reads the board itself; gone or unknown, a prompt reaches nobody and the resume would still reopen its report."""
     try: _, u = get_unit(cfg, name)
     except Err: return   # not an open unit (the orchestrator's own agent, a closed unit): the board answer is all
+    if not cfg.hosts[u["host"]].get("local") and not cfg.run.dry:
+        # The agent writes its verdict on its host. The watcher copy can still say PENDING.
+        with cfg.unlocked(): rc = fetch_reports(cfg, u)
+        if rc: return say(f"{name}: answer recorded on the board; could not verify its verdict on {u['host']}")
+    if (verdict(cfg, u) or "").startswith("VERDICT: DONE"):
+        return say(f"{name}: answer recorded on the board; unit already DONE")
     st = unit_state(u, {}, herdr_agents(cfg)) if u.get("via") == "herdr" else None
     if st not in (None, "idle"): return say(f"{name} not resumed with the answer: its herdr agent is {st}" + (" and reads it on the board" if st == "working" else ""))
     try: cmd_resume(cfg, argparse.Namespace(unit=name, message=f"The answer to your question {q}: {text}", force=False, budget=None))
@@ -819,6 +825,12 @@ def cmd_resume(cfg, a):
     u.pop("parked", None); bd.save(u)
     bd.comment(u["id"], f"{ts()} resumed")
 
+def fetch_reports(cfg, u):
+    h = cfg.hosts[u["host"]]; od = cfg.p("out", "out") / u["name"]
+    od.mkdir(parents=True, exist_ok=True)
+    src = f"{h['ssh']}:{h['root']}/out/{u['name']}/"
+    return sh(["rsync", "-a", "--ignore-missing-args", "-e", " ".join(SSH), src + "REPORT.md", src + "report.json", str(od) + "/"], timeout=120)[0]
+
 def save_output(cfg, u):
     """Bring a remote unit's output folder here (out/<unit>/: REPORT.md, api.json and each run's api-<run>.json, logs; never the
     key fifo) and keep its pueue task's log. Nothing is written outside out/<unit>/ (soak 43b: the report of a unit that continued
@@ -826,14 +838,12 @@ def save_output(cfg, u):
     h = cfg.hosts[u["host"]]; n = u["name"]; od = cfg.p("out", "out") / n
     cmd = ["rsync", "-a", "--exclude", "*.key", "-e", " ".join(SSH), f"{h['ssh']}:{h['root']}/out/{n}/", str(od) + "/"]
     if cfg.run.dry: say("+ " + shlex.join(cmd)); return True
-    od.mkdir(parents=True, exist_ok=True)
     # the report first, on its own: a bulky output folder that timed out left the 17-byte seed here while the host held the report
-    src = f"{h['ssh']}:{h['root']}/out/{n}/"
-    rr = sh(["rsync", "-a", "--ignore-missing-args", "-e", " ".join(SSH), src + "REPORT.md", src + "report.json", str(od) + "/"], timeout=120)
+    report_rc = fetch_reports(cfg, u)
     rc, o, e = sh(cmd, timeout=600)
     if rc:
         u["_sync_error"] = (f"timed out after 600 s copying out/{n}/ (its bulky files: janus tidy)" if rc == 124 else f"exit {rc}: {(e or o).strip()[-160:]}") \
-            + ("; its REPORT.md was brought here" if rr[0] == 0 else f"; its REPORT.md was not brought here either (exit {rr[0]})")
+            + ("; its REPORT.md was brought here" if report_rc == 0 else f"; its REPORT.md was not brought here either (exit {report_rc})")
         return False
     if u.get("via") == "pueue" and u.get("task") is not None: save_task_log(cfg, h, u, u["task"])
     return True

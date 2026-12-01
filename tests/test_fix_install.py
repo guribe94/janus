@@ -652,7 +652,7 @@ class Item12NewWorktree(unittest.TestCase):
         import argparse
         base = dict(unit=unit, kind="implement", tier="normal", host="here", model="m", brief=None, cwd=None, budget=None,
                     test_host=None, allow_main=True, of=None, report=None, resume_of=None, item=None,
-                    probes={"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}})
+                    probes={"here": {"name": "here", "ok": True, "clients": {"claude": ["subscription"]}, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}})
         base.update(kw); return argparse.Namespace(**base)
 
     def test_a_refused_launch_leaves_no_worktree_or_branch(self):

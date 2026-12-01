@@ -30,10 +30,11 @@ def cmd_watch(cfg, a):
             with cfg.writer(wait=120):   # short state work only: every step below lets go of it for its host I/O (cfg.unlocked)
                 t0 = now(); STEP_S.clear()
                 try: return watch_pass(cfg, log, pre)
-                finally:   # skill-fix57: how long the pass held the writer lock and on what (check: watcher:lock)
+                finally:   # Elapsed processing includes steps that temporarily release the writer lock.
+                    elapsed = now() - t0
                     slow = dict(sorted(((n, round(s)) for n, s in STEP_S.items() if s >= 5), key=lambda x: -x[1])[:4])
-                    if not cfg.run.dry: cfg.jput("watch_lock.json", {"t": int(now()), "held": round(now() - t0), "slow": slow})
-                    if now() - t0 >= 60: log(f"pass held the writer lock {now() - t0:.0f} s; slowest: " + (", ".join(f"{n} {s} s" for n, s in slow.items()) or "none over 5 s"))
+                    if not cfg.run.dry: cfg.jput("watch_lock.json", {"t": int(now()), "held": round(elapsed), "slow": slow})
+                    if elapsed >= 60: log(f"watcher processing elapsed {elapsed:.0f} s; slowest: " + (", ".join(f"{n} {s} s" for n, s in slow.items()) or "none over 5 s"))
     except Err as e: log(f"pass skipped: {e}")
     except Exception as e:   # never a silent death (budget-follow item 8): the cause is in watch.log, and the next pass runs
         log(f"pass failed: {type(e).__name__}: {e} | " + " | ".join(traceback.format_exc().strip().splitlines()[-3:-1])[:400])

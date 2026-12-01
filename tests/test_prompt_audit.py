@@ -204,7 +204,8 @@ class HostUpkeep(unittest.TestCase):
         d, cfg = project(FAR); hs = {"far": {"ok": True, "res": [], "hist": [], "sched": [], "direct": [], "pueue": {"tasks": {}}, "cap_pause": "", "janus_copy": "20261115-122723-2e3bbe3df1"}}
         F = lambda: dict(janus.host_findings(cfg, hs, []))
         with mock.patch.object(janus, "ready_work", lambda cfg: []), mock.patch.object(janus, "other_projects", lambda cfg: []):
-            self.assertNotIn("copy:far", F())                                           # a checkout is no release: nothing to compare
+            with mock.patch.object(janus, "JANUS_SELF", d / "janus.py"):
+                self.assertNotIn("copy:far", F())                                       # a checkout is no release: nothing to compare
             with mock.patch.object(janus, "JANUS_SELF", Path("/r/20261126-000534-15642dba9f/janus.py")):
                 self.assertIn("janus install-host far", F()["copy:far"])
                 hs["far"]["janus_copy"] = "20261126-000534-15642dba9f"; self.assertNotIn("copy:far", F())

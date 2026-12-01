@@ -112,14 +112,13 @@ def pane_tool():
 
 # Host discovery (imp-sched item 1): read-only, one shell run per host (local sh or one ssh), no assumption about the OS. Prints
 # key=value lines; tool=, feature=, login= and dev= repeat. PATH gets the host's bin dir (%(bin)s) like the probe; %(agent_env)s is
-# the host's agent_env (agents' HOME and PATH may differ from the login's), run in a subshell before the agent CLI and login checks.
+# the host's agent_env (agents' HOME and PATH may differ from the login's), run in a subshell for the agent CLI inventory. Login status comes from the live probe.
 HOST_FACTS = r'''PATH="$HOME/.local/bin:%(bin)s:$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 echo "arch=$(uname -m)"
 if [ "$(uname)" = Darwin ]; then
   echo "os=mac"; echo "cores=$(sysctl -n hw.ncpu)"; echo "mem_mb=$(( $(sysctl -n hw.memsize) / 1048576 ))"
   ioreg -p IOUSB -w0 2>/dev/null | grep -q '+-o .*@' && echo "dev=usb"
   [ "$(uname -m)" = arm64 ] && echo "dev=gpu"
-  security find-generic-password -s 'Claude Code-credentials' >/dev/null 2>&1 && echo "login=claude"
 else
   echo "os=linux"; echo "cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"; echo "mem_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)"
   ls /dev/bus/usb/*/* >/dev/null 2>&1 && echo "dev=usb"
@@ -142,9 +141,7 @@ if [ "$(uname)" = Darwin ]; then kc sccache "${SCCACHE_DIR:-$HOME/Library/Caches
 command -v ccache >/dev/null 2>&1 && kc ccache "$(ccache -k cache_dir 2>/dev/null)"
 ( %(agent_env)s
   for t in claude codex opencode; do command -v "$t" >/dev/null 2>&1 && echo "tool=$t"; done   # agents' PATH may differ too
-  { [ -s "$HOME/.claude/.credentials.json" ] || grep -qs oauthAccount "$HOME/.claude.json"; } && echo "login=claude"
-  [ -s "$HOME/.codex/auth.json" ] && echo "login=codex"
-  [ -s "$HOME/.local/share/opencode/auth.json" ] && echo "login=opencode" ) 2>/dev/null
+) 2>/dev/null
 true'''
 
 # Shared build caches (janus.toml [caches]): one line per cache, run where the job's command runs (the host, or its container).

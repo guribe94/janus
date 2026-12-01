@@ -48,7 +48,7 @@ class Liveness(Base):
     def test_a_returning_host_that_answers_loses_its_mark(self):
         """Catches: a returning mark that outlives the outage, so the next long outage of that host never relaunches anything."""
         self.mark("far", "returning"); self.mark("here", "gone"); self.down("far", 90)
-        with mock.patch.object(janus, "probe", lambda n, h, ro=False, cfg=None: {"name": n, "ok": True}), mock.patch.object(janus, "host_facts", lambda *a, **k: {}):
+        with mock.patch.object(janus, "probe", lambda n, h, **kw: {"name": n, "ok": True}), mock.patch.object(janus, "host_facts", lambda *a, **k: {}):
             janus.probe_all(self.cfg)
         self.assertEqual(self.cfg.jget("host-marks.json").keys(), {"here"}); self.assertEqual(self.cfg.jget("hosts.json"), {})
 

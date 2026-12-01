@@ -4,6 +4,7 @@ parse/read/spend/committed/append, reserve_budget/ledger_done (one row per run u
 settle_run, read_secret/model_ok. Every row is written once under the fcntl lock (section 9: keep the lock and per-run
 idempotency). unreconciled() stays with its callers until the findings split (it reads budgets/park helpers)."""
 from janus.context import NUM, Locked, Err, atomic_write, say, now
+from janus.client_auth import CLIENTS
 from janus.platform import secret_get
 import json, os, re, time
 from pathlib import Path
@@ -245,6 +246,21 @@ def read_secret(pv):
 def model_tool(mc):
     """The coding client a model runs in (config: tool, else kind when it is a client, else the vendor's)."""
     return mc.get("tool") or (mc["kind"] if mc.get("kind") in ("claude", "codex", "opencode") else {"anthropic": "claude", "openai": "codex"}.get(mc.get("vendor"), mc.get("kind")))
+
+def login_refusal(cfg, model, clients):
+    """A login restriction on the agent host. API tasks get their credentials from the configured provider."""
+    kind = model.get("kind")
+    if kind not in CLIENTS: return None
+    state = clients.get(kind, "unknown")
+    if not isinstance(state, list): return f"{kind} login: {state}"
+    if kind == "opencode":
+        provider, sep, _ = (model.get("model") or "").partition("/")
+        if not sep: return "OpenCode model has no explicit provider to verify"
+        required = provider
+    else:
+        required = cfg.prov.get(model.get("provider"), {}).get("auth") or "subscription"
+    return None if required in state else f"{kind} needs {required} login"
+
 
 def route_ok(cfg, m):
     """(ok, why not): may a unit use model m at all? The one place the human's restrictions are enforced (provider enabled, [routing]

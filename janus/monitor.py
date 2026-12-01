@@ -14,6 +14,7 @@ from janus.beads import unit_record
 from janus.actions.jobs import job_progress
 from janus.cap import CAP_DEFAULTS, capv
 from janus.board import board_dir
+from janus.client_auth import CLIENTS
 from janus.context import CONF, Cfg, Err, Run, handoff_path, sh, standby
 from janus.rigor import project_level
 from janus.ledger import model_tool
@@ -195,20 +196,9 @@ def collect_liveness(cfg):
     return {"live": {n: [st, num(s)] for n, (st, s) in live.items()}, "after": {n: capv(cfg, h, "down_after_min") * 60 for n, h in cfg.hosts.items()}}
 
 def collect_host(cfg, name):
-    p = probe(name, cfg.hosts[name], ro=True, cfg=cfg)
+    p = probe(name, cfg.hosts[name], ro=True, cfg=cfg, clients=True)
     if not p.get("ok"): raise Err(p.get("err") or "unreachable")
     return p
-
-def collect_facts(cfg):
-    """{host: discovered facts} as cached by janus hosts / check (.janus/hosts-facts.json, read directly): absent is {} (never
-    discovered: unknown, not absent), a file that cannot be read or parsed is an error the monitor shows."""
-    p = cfg.f("hosts-facts.json")
-    if not p.exists(): return {}
-    try: d = json.loads(p.read_text())
-    except (OSError, ValueError) as e: raise Err(f"hosts-facts.json unreadable ({err_text(e)})")
-    if not isinstance(d, dict): raise Err("hosts-facts.json unreadable (not an object)")
-    return {n: {"at": num(f.get("at")), "tools": [clean(x, 20) for x in f.get("tools", [])][:60], "logins": [clean(x, 20) for x in f.get("logins", [])][:20]}
-            for n, f in d.items() if isinstance(f, dict)}
 
 PCT = re.compile(r"(?<![\w.])~?(\d{1,3})\s?%")
 
@@ -327,7 +317,6 @@ class Collector:
                 if closed is None: st.fail("checklist", "closed units unavailable", self.clock())
                 else: self.step("checklist", collect_checklist, cfg, units, backlog, history)
             self.step("board", collect_board, cfg)
-            self.step("facts", collect_facts, cfg)
             self.step("liveness", collect_liveness, cfg)
             self.step("handoff", collect_handoff, cfg)
             known = units if units is not None else (prev.get("units", Source()).data or [])
@@ -410,7 +399,7 @@ OVERVIEW_COLS = (("ITEM", 14, 9, False), ("NOW", 60, 9, True))
 BACKLOG_COLS = (("ITEM", 24, 9, True), ("STATE", 34, 8, False), ("UNITS", 38, 7, False), ("HOST", 10, 4, False), ("LAST", 9, 6, False))
 BOARD_COLS = (("NEW", 3, 7, False), ("TIME", 16, 5, False), ("KIND", 9, 8, False), ("AGENT", 24, 6, False), ("MESSAGE", 40, 9, True))
 HOST_COLS = (("HOST", 12, 9, False), ("STATE", 15, 8, False), ("RUN/QUEUED", 10, 7, False), ("AGENTS", 11, 6, False), ("LOAD", 6, 4, False), ("RAM FREE", 8, 5, False),
-             ("ADMISSION", 22, 6, False), ("TOOLS (FACTS AGE)", 24, 3, False), ("NOTE", 30, 2, True))
+             ("ADMISSION", 22, 6, False), ("TOOLS (LOGIN AGE)", 24, 3, False), ("NOTE", 30, 2, True))
 ENDED_COLS = WORK_COLS + (("STAGE", 8, 8, False), ("WHEN", 9, 8, False))
 TAB_COLS = {"Board": BOARD_COLS, "Overview": OVERVIEW_COLS, "Backlog": BACKLOG_COLS, "Ended": ENDED_COLS}   # every other tab: WORK_COLS
 WINDOWS = ((86400, "24h"), (7 * 86400, "7d"), (None, "all"))   # the Ended tab's window and the header's flow counts; w cycles them
@@ -691,14 +680,14 @@ def derive(view, now, interval):
     herdr_used = any(u.get("via") == "herdr" for u in units or [])
     srcs = {"Active": [("units", "units"), ("reports-open", "local reports")] + ([("herdr", "herdr")] if herdr_used else []), "Backlog": [("backlog", "beads backlog")],
             "Ended": [("units", "units"), ("closed", "closed units"), ("reports-closed", "closed reports")], "Board": [("board", "board")],
-            "Overview": [("handoff", "handoff"), ("checklist", "checklist"), ("facts", "tool facts")]}
+            "Overview": [("handoff", "handoff"), ("checklist", "checklist")]}
     for t in TABS:
         known = all(S(n).data is not None for n in PRIMARY[t]); m.counts[t] = len(rows[t]) if known else None
         m.banners[t] = general + [x for x in (source_note(lbl, S(n), now, limit) for n, lbl in srcs[t]) if x]
         if not rows[t]:
             bad = [x for x in m.banners[t] if "UNAVAILABLE" in x or "unreadable" in x]
             m.empty[t] = EMPTY[t] if known else (bad[0] if bad else "Loading...")
-    for n in hosts: m.machines.append(machine_row(n, S(f"host:{n}"), now, limit, None if units is None else live.get(n, [0, 0, 0]), S("facts"), now, lv.get(n)))
+    for n in hosts: m.machines.append(machine_row(n, S(f"host:{n}"), now, limit, None if units is None else live.get(n, [0, 0, 0]), live=lv.get(n)))
     m.machines.sort(key=lambda r: r.style == "dim" and r.cells[1].startswith(KNOWN_DOWN))   # stable: the hosts given up on go last, in config order
     if S("handoff").data is not None or S("handoff").err:
         m.rows["Overview"] = overview_rows(m, rows, S("handoff"), now, view)
@@ -708,16 +697,17 @@ def derive(view, now, interval):
     m.problems = sum(1 for n, s in view.items() if n not in known and source_state(s, now, limit) in ("failed", "stale"))
     return m
 
-def tools_text(n, fs, now):
-    """The coding clients a host has, from the cached discovery: name (+ when a login is present), and how old that reading is.
-    Never discovered is 'unknown' and an unreadable cache says so: neither reads as 'none'."""
-    if fs.err and fs.data is None: return "unknown (facts unreadable)"
-    if fs.data is None: return "unknown"
-    f = fs.data.get(n)
-    if not f: return "unknown (never discovered)"
-    names = [c + ("+" if c in f["logins"] else "") for c in ("claude", "codex", "opencode") if c in f["tools"]]
-    age = fmt_dur(now - f["at"]) if f.get("at") else "?"
-    return (" ".join(names) or "no client") + f" ({age})" + (" facts unreadable now" if fs.err else "")
+def tools_text(source, now):
+    clients = (source.data or {}).get("clients")
+    if not clients: return "unknown"
+    labels = []
+    for name in CLIENTS:
+        state = clients.get(name, "unknown")
+        if state == "missing": continue
+        suffix = "+" if isinstance(state, list) and state else "?" if state == "unknown" else ""
+        labels.append(name + suffix)
+    age = fmt_dur(now - source.ok_at) if source.ok_at is not None else "?"
+    return (" ".join(labels) or "no client") + f" ({age})"
 
 def overview_rows(m, rows, hand, now, view):
     """The overview: the current checkpoint from the handoff, the work by state, the machines, and what could not be read."""
@@ -755,7 +745,7 @@ def short_err(e):
     low = str(e or "").lower()
     return next((w for k, w in SSH_WHY if k in low), clean(e, 60))
 
-def machine_row(n, s, now, limit, agents, facts=None, _now=None, live=None):
+def machine_row(n, s, now, limit, agents, live=None):
     """One host's row. live: janus's judgement of it (collect_liveness): stranded, gone or returning while it does not answer is a
     known-down host, dimmed, with '-' for what cannot be read (not '?': nothing is expected from it) and the units stranded there."""
     k = source_state(s, now, limit); p = s.data or {}
@@ -767,7 +757,7 @@ def machine_row(n, s, now, limit, agents, facts=None, _now=None, live=None):
                                               "stranded": "its work is relaunched elsewhere", "returning": "marked returning: its work waits for it"}[hl]   # the reason first: narrow screens cut the end
         st = {"gone": "GONE", "stranded": f"DOWN {d}", "returning": f"RETURNING {d}"}[hl]
         ag = "?" if agents is None else f"{agents[2]} stranded" if len(agents) > 2 and agents[2] else "0"
-        return Row(f"h:{n}", (n, st, "-", ag, "-", "-", "-", tools_text(n, facts, now) if facts is not None else "?", clean(note, 120)), "dim", [], False)
+        return Row(f"h:{n}", (n, st, "-", ag, "-", "-", "-", tools_text(s, now), clean(note, 120)), "dim", [], False)
     run, qd = num(p.get("cap_rj")), None
     if p.get("pueue") is not None:
         tasks = list(((p.get("pueue") or {}).get("tasks") or {}).values()); w = [num(p.get("wait_jobs"))]
@@ -786,7 +776,7 @@ def machine_row(n, s, now, limit, agents, facts=None, _now=None, live=None):
         state, style, note = "QUEUE UNKNOWN", "warn", "host answered; queue status unavailable"
     adm = clean(p.get("cap_admit"), 40) if s.data is not None else ""
     adm = "?" if not adm else "admits" if adm == "yes" else "blocked: " + adm
-    tools = tools_text(n, facts, now) if facts is not None else "?"
+    tools = tools_text(s, now)
     return Row(f"h:{n}", (n, state, f"{'?' if run is None else run}/{'?' if qd is None else qd}", ag, load, ram, adm, tools, clean(note, 120)), style, [], k in ("stale",))
 
 # ---------------------------------------------------------------- screen: rows to lines

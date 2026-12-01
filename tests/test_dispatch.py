@@ -304,7 +304,7 @@ class BriefFirst(unittest.TestCase):
     def setUp(self):
         self.r = Path(tempfile.mkdtemp(prefix="janus-rem-"))
         self.d, self.cfg = project(CONF + f'\n[hosts.far]\nssh = "nowhere"\nroot = "{self.r}"\nram_gb = 64\ncores = 16\n'
-                                   '\n[providers.oc]\nenabled = true\n[models.oc]\nprovider = "oc"\nkind = "opencode"\nmodel = "z"\n')
+                                   '\n[providers.oc]\nenabled = true\n[models.oc]\nprovider = "oc"\nkind = "opencode"\nmodel = "openrouter/test"\n')
         (self.d / "S.md").write_text(CHECK); self.w = World(); self.w.patch(self)
         real = janus.hrun; p = mock.patch.object(janus, "hrun", lambda h, script, **k: real({"local": True}, script, **k)); p.start(); self.addCleanup(p.stop)
         self.hs = {"here": host_probe(name="here", cap_pause="full"), "far": host_probe(name="far")}

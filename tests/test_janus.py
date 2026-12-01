@@ -191,9 +191,9 @@ class PromptFixes(unittest.TestCase):
         B("direct", "a1", "third")
         o3 = B("read", "a1")[1]; self.assertIn("third", o3); self.assertNotIn("second", o3)
     def test_the_opencode_launch_writes_the_absolute_report_path_in_the_header(self):
-        d, cfg = project('\n[providers.oc]\nenabled = true\n[models.oc]\nprovider = "oc"\nkind = "opencode"\nmodel = "z"\n')
+        d, cfg = project('\n[providers.oc]\nenabled = true\n[models.oc]\nprovider = "oc"\nkind = "opencode"\nmodel = "openrouter/test"\n')
         (d / ".janus/briefs/u.md").write_text("TIER: NORMAL\nSCOPE: all\nWrite REPORT.md.\nPROOF: x\n")
-        hs = {"here": {"name": "here", "ok": True, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}}
+        hs = {"here": {"name": "here", "ok": True, "clients": {"opencode": ["openrouter"]}, "pueue": {"tasks": {}}, "avail_mb": "64000", "disk_gb": "100", "load": "0"}}
         class FakeBeads:
             def __init__(self, cfg): pass
             def units(self): return []
@@ -453,7 +453,7 @@ class Register(unittest.TestCase):
 
 def host_probe(**k):
     """A probe result as probe() returns it, for the capacity model."""
-    return {"ok": True, "res": [], "hist": [], "sched": [], "direct": [], "pueue": {"tasks": {}}, "cap_pause": "", **k}
+    return {"ok": True, "clients": {"claude": ["subscription"], "codex": ["subscription"], "opencode": ["openrouter"]}, "res": [], "hist": [], "sched": [], "direct": [], "pueue": {"tasks": {}}, "cap_pause": "", **k}
 
 class Capacity(unittest.TestCase):
     """janus-fixes8: reservations, history, back-pressure, agents against build capacity (runs/cap.sh is the one rule)."""

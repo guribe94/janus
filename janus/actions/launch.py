@@ -11,7 +11,7 @@ from janus.budgets import budget_for, budget_note, finish_refusal, transcript_co
 from janus import lane
 from janus.cap import FACTS, build_room, cap_call, cap_nums, capv, host_cap, record_history, tree_rss_mb
 from janus.context import EXCL, Err, LockLost, JANUS_SELF, SSH, X, atomic_write, clean_env, findkey, hrun, now, pq, qp, say, sh, ts
-from janus.ledger import committed, ledger_done, model_ok, model_tool, read_secret, reserve_budget, reserved, run_cost
+from janus.ledger import committed, ledger_done, login_refusal, model_ok, model_tool, read_secret, reserve_budget, reserved, run_cost
 from janus.memory import agent_memory, agent_memory_path, memory_text
 from janus.platform import herdr, herdr_text
 from janus.project import project_id, tag, tmux_name
@@ -391,8 +391,9 @@ def choose(cfg, a, brief, mc, units, hs, *, exclude=None, feasibility=None, brie
             notes.append(f"{n}: unreachable or unknown"); continue
         queue = p.get("pueue")
         if not isinstance(queue, dict) or not isinstance(queue.get("tasks"), dict): notes.append(f"{n}: queue status unknown"); continue
-        if n in allowed: live_agents.add(n)
-        if n not in allowed: notes.append(f"{n}: model not allowed on this agent host")
+        refusal = login_refusal(cfg, mc, p.get("clients", {})) if n in allowed else "model not allowed on this agent host"
+        if not refusal: live_agents.add(n)
+        if refusal: notes.append(f"{n}: {refusal}")
         elif n in (exclude or {}): notes.append(f"{n}: {exclude[n]}")
         else:
             slots, reason = room(cfg, n, p, units, a.kind == "cleanup")
@@ -513,24 +514,36 @@ def write_seed(src, dst):
 DIALOGS = [   # startup dialogs janus gets past (fixes5 item 10): (text in the pane, keys to send)
     (r"Yes, I trust this folder", ["Down", "Enter"]),   # Claude Code 2.1 ("Quick safety check"): the cursor starts on "No, exit"
     (r"trust the (files|contents) (in|of) this (folder|directory)|Do you trust", ["Enter"]),
-    (r"Update available|new version of Codex|Skip until next version", ["Down", "Enter"]),
+    (r"(?m)^\s*[›❯]?\s*(?:\d+\.\s*)?Skip until next version\s*$", ["Down", "Enter"]),
     (r"Press Enter to continue", ["Enter"])]
 
 BLOCKERS = [   # startup screens janus never answers (trust is the owner's): the start fails at once, naming them
     (r"\d+\s+hooks?\s+needs?\s+review", "Codex asks to review its hooks (a hook file was rewritten: their event:index moved): the owner trusts them once with /hooks in an interactive codex"),
 ]
 
-def past_dialogs(read, send, status=None, tries=10):
+def past_dialogs(read, send, status=None, tries=10, *, codex_folder=None, fresh=False):
     """Get a coding client past its startup dialogs (DIALOGS): None once its screen shows none, else why not. read(): the screen
     text (None: nothing to read, the caller's own check decides); send(*keys); status(): the agent's status where the pane tool
     reports one (herdr). Without a status (tmux on another host) the screen must settle, non-empty and the same on two reads, so
     a dialog drawn a moment after the start is still seen."""
     last = hit = None
+    trust_seen = False
     for _ in range(tries):
         txt = read()
-        if txt is None: return None
+        if txt is None: break
         stop = next((w for rx, w in BLOCKERS if re.search(rx, txt, re.I)), None)
         if stop: return stop
+        if codex_folder and re.search(r"Trust this folder\?|Do you trust|trust the (files|contents)", txt, re.I):
+            host, folder = codex_folder
+            shown = re.search(r"(?m)^\s*Folder access[ \t]*\n[ \t]*([^\n]+)", txt)
+            if (not fresh or not shown or shown[1].strip() != folder
+                    or not re.search(r"(?m)^\s*›\s*1\. Trust and continue\s*$", txt)):
+                return f"Codex folder trust requires owner approval on {host} for {folder}"
+            if not trust_seen: send("Enter")
+            trust_seen = True; last = None; time.sleep(2); continue
+        if trust_seen:
+            if not txt.strip(): time.sleep(2); continue
+            if "esc to interrupt" in txt.lower(): return None
         hit = next((k for rx, k in DIALOGS if re.search(rx, txt, re.I)), None)
         if hit: send(*hit); last = None; time.sleep(2); continue
         if status is not None:
@@ -538,7 +551,8 @@ def past_dialogs(read, send, status=None, tries=10):
             return None if st in ("idle", "working", "done", None) else f"agent {st} at start: {txt[-200:]}"
         if txt.strip() and txt == last: return None
         last = txt; time.sleep(2)
-    return f"startup dialog still shown after {tries} tries" if hit else None   # a screen that never settles: started, check watches it
+    if trust_seen: return f"Codex folder trust did not clear on {codex_folder[0]} for {codex_folder[1]}"
+    return f"startup dialog still shown after {tries} tries" if hit else None
 
 def herdr_screen(name, pane):
     """past_dialogs' (read, send, status) for an agent in a herdr pane."""
@@ -546,7 +560,7 @@ def herdr_screen(name, pane):
             lambda *k: herdr("pane", "send-keys", pane, *k),
             lambda: ((herdr("agent", "get", name) or {}).get("agent") or {}).get("agent_status"))
 
-def start_tmux(cfg, h, tm, inner):
+def start_tmux(cfg, h, tm, inner, **dialogs):
     """Start an agent in tmux session tm on host h, get it past its startup dialogs and confirm the session is alive: its pane pid.
     Err when the session cannot start, ends at once (a broken command line) or still shows a dialog."""
     pre = f'PATH="$HOME/.local/bin:{h.get("bin", "")}:$PATH"; '; q = shlex.quote(tm)
@@ -558,7 +572,7 @@ def start_tmux(cfg, h, tm, inner):
     if cfg.run.dry: return pid
     def read():
         r = hrun(h, pre + f"tmux capture-pane -p -t {q}"); return r[1] if r[0] == 0 else None
-    d = past_dialogs(read, lambda *k: hrun(h, pre + f"tmux send-keys -t {q} " + " ".join(k)))
+    d = past_dialogs(read, lambda *k: hrun(h, pre + f"tmux send-keys -t {q} " + " ".join(k)), **dialogs)
     rc = hrun(h, pre + f"tmux has-session -t {q}")[0]
     if rc in (124, 255): raise StartUnconfirmed(f"{tm}: tmux startup could not be confirmed")
     if rc or not pid: raise Err(f"the agent's tmux session {tm} ended at once; nothing is running")
@@ -720,6 +734,18 @@ def launch_cwd(cfg, a, name):
     if a.cwd: return Path(a.cwd).resolve(), None
     return cfg.root.resolve(), (f"note: no worktree made for {name}: it runs in the project root {cfg.root.resolve()}. For a tree of its own "
                                 "launch with --new-worktree <repo> (or --cwd <its worktree>)")
+
+def prepare_remote_tree(cfg, hn, h, name, rcwd):
+    """Only a successful exclusive mkdir identifies a remote unit directory this launch created."""
+    root = h["root"]
+    dirs = (f"{root}/worktrees", f"{root}/briefs", f"{root}/out/{name}", f"{root}/run", f"{root}/base")
+    rc, out, _ = X(cfg, h, "mkdir -p " + " ".join(qp(x) for x in dirs)
+                   + f" && {{ if mkdir {qp(rcwd)} 2>/dev/null; then echo created; else test -d {qp(rcwd)}; fi; }}"
+                   + f" && cd {qp(rcwd)} && pwd -P")
+    if rc: raise Err(f"cannot prepare {hn}:{rcwd}")
+    lines = out.strip().splitlines()
+    folder = lines[-1] if lines and lines[-1].startswith("/") else None
+    return folder, bool(folder and lines == ["created", folder])
 
 def new_worktree(repo, cwd, name, ref="main"):
     """Item 16b: make a fresh worktree of repo at cwd on a new branch name, started from ref. A unit that gets a tree of its own
@@ -996,9 +1022,8 @@ def cmd_launch(cfg, a):
             if not local:
                 root = h["root"]; rcwd = f"{root}/worktrees/{name}"; rbrief = f"{root}/briefs/{name}.md"
                 env["JANUS_REPORT"] = f"{root}/out/{name}/REPORT.md"
-                rc_, o_, _ = X(cfg, h, "mkdir -p " + " ".join(qp(x) for x in (rcwd, f"{root}/briefs", f"{root}/out/{name}", f"{root}/run", f"{root}/base"))
-                               + f" && cd {qp(rcwd)} && pwd -P")
-                if rc_ == 0 and o_.strip().startswith("/"): u["rcwd_abs"] = o_.strip().splitlines()[-1]   # the transcript folder's name (#4)
+                folder, remote_fresh = prepare_remote_tree(cfg, hn, h, name, rcwd)
+                if folder: u["rcwd_abs"] = folder
                 cmd = ["rsync", "-a", "--delete", "-e", " ".join(SSH), *EXCL, *foreign_excludes(cfg, hn, h, str(cwd)), f"{cwd}/", f"{h['ssh']}:{rcwd}/"]
                 if cfg.run.dry: say("+ " + shlex.join(cmd))
                 else:
@@ -1068,8 +1093,8 @@ def cmd_launch(cfg, a):
                     record_start_target("herdr")
                     r = sh(["herdr", "agent", "start", name, "--kind", mc["kind"], "--pane", pane, "--timeout", "90000", "--", *agent_args(mc)], timeout=100)
                     if r[0] == 124: raise StartUnconfirmed(f"{name}: Herdr start timed out; janus status names its recovery")
-                    d = past_dialogs(*herdr_screen(name, pane), tries=6)
-                    if r[0] and d: raise Err("herdr agent start failed: " + (r[2] or d)[:160])
+                    d = past_dialogs(*herdr_screen(name, pane), tries=6, codex_folder=(hn, str(cwd)) if mc["kind"] == "codex" else None,
+                                     fresh=bool(getattr(a, "new_worktree", None)))
                     if d: raise Err(f"{name}: {d}")
                     herdr("agent", "prompt", name, prompt)
                     u.update(via="herdr", pid=findkey(herdr("pane", "process-info", "--pane", pane), "pid"))
@@ -1085,7 +1110,8 @@ def cmd_launch(cfg, a):
                     e = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
                     inner = f"cd {qp(rcwd)} && exec env {e} {agent_scope(cfg, h, mc)}{shlex.join(tool_argv(mc, prompt))}"   # fixes5 item 7
                     record_start_target("tmux")
-                    u.update(via="tmux", tmux=tm, pid=start_tmux(cfg, h, tm, inner))   # launched: alive and past its startup dialogs
+                    dialogs = {"codex_folder": (hn, u.get("rcwd_abs", rcwd)), "fresh": remote_fresh and not a.cwd} if mc["kind"] == "codex" else {}
+                    u.update(via="tmux", tmux=tm, pid=start_tmux(cfg, h, tm, inner, **dialogs))
                 if not cfg.run.dry: u["start_state"] = "running"
                 if not cfg.run.dry: agent_res(cfg, hn, h, name, u["pid"])
                 if not cfg.run.dry:
